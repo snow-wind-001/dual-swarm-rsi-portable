@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Universal 16-Slice Parallel Red-Team Verifier v1.2 (OpenEvolve Cascade + Coaching Artifacts).
+"""Universal 16-Slice Parallel Red-Team Verifier v1.3 (Declarative Wiring + Strict Promote Mode).
 
-Copy into `<project>/tools/swarm16_verifier.py` and customize domain hooks in `SLICE_REGISTRY`.
-
-v1.2 Features:
-  - Strictly read-only on candidate code (`PYTHONDONTWRITEBYTECODE=1`).
-  - OpenEvolve Two-Tier Cascade (`--tier cascade|smoke|full`):
-      * `smoke`: runs fast gatekeeper slices (`S01`..`S04`) in <2s.
-      * `cascade`: runs `smoke` first and short-circuits `S05`..`S16` immediately on failure.
-      * `full`: runs all 16 independent falsification slices concurrently (`--workers 16`).
-  - Side-channel `coaching_artifacts` extraction (failed slice summaries, slowest/worst cases,
-    and fragile cases for RSIAgent DRS deep targeting).
+v1.3 Upgrades over v1.2:
+  1. Eliminates silent placeholder false-positives: unwired slices report `wired=False`,
+     `status="UNWIRED"`, and `--mode promote` fails unless every selected slice is either
+     wired or explicitly exempted via `--allow-unwired`.
+  2. Declarative `--slices-config <slices.json>`: wire `S03..S16` via shell command templates,
+     timeouts, regex/JSON metric extractors, and thresholds without rewriting Python code.
+  3. Direction-aware `worst_or_fragile_cases` (`--direction maximize|minimize`) so minimize
+     tasks (loss/RMSE/latency) pick the HIGHEST-error cases for DRS targeting.
+  4. Cross-OS `S02` ABI check (`readelf` on Linux, `otool -L` on macOS, graceful skip when
+     binary inspection tools are absent).
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -36,6 +38,7 @@ SECRET_PATTERNS = (
 )
 
 SMOKE_SLICE_PREFIXES = ("S01_", "S02_", "S03_", "S04_")
+SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "target", "build", "dist"})
 
 
 def utc_now() -> str:
@@ -63,111 +66,239 @@ def run_cmd_isolated(
     )
 
 
-def s01_upload_compliance(target: Path, ctx: dict[str, Any]) -> tuple[bool, dict[str, Any], list[str]]:
+def s01_upload_compliance(target: Path, ctx: dict[str, Any]) -> tuple[str, dict[str, Any], list[str]]:
     failures: list[str] = []
-    dirty = [
-        str(p.relative_to(target))
-        for p in target.rglob("*")
-        if p.name == "__pycache__" or p.suffix == ".pyc"
-    ]
-    if dirty:
-        failures.append(f"bytecode/cache artifacts present: {dirty[:5]}")
+    dirty: list[str] = []
     secret_hits: list[str] = []
     file_count = 0
-    for f in target.rglob("*"):
-        if f.is_file() and "__pycache__" not in f.parts:
+
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        if Path(dirpath).name == "__pycache__":
+            dirty.append(str(Path(dirpath).relative_to(target)))
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for fn in filenames:
+            p = Path(dirpath, fn)
+            rel = str(p.relative_to(target))
+            if p.suffix in {".pyc", ".pyo"}:
+                dirty.append(rel)
+                continue
             file_count += 1
-            if f.suffix.lower() in {".py", ".sh", ".json", ".md", ".yaml", ".yml", ".cpp", ".h", ".env"}:
-                txt = f.read_text(encoding="utf-8", errors="ignore")
-                if any(p.search(txt) for p in SECRET_PATTERNS):
-                    secret_hits.append(str(f.relative_to(target)))
+            if p.suffix.lower() in {".py", ".sh", ".json", ".md", ".yaml", ".yml", ".cpp", ".h", ".env"}:
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                if any(pat.search(txt) for pat in SECRET_PATTERNS):
+                    secret_hits.append(rel)
+
+    if dirty:
+        failures.append(f"bytecode/cache artifacts present: {dirty[:5]}")
     if secret_hits:
         failures.append(f"hardcoded secret pattern in: {secret_hits}")
-    return not failures, {"file_count": file_count, "dirty_count": len(dirty)}, failures
+    return ("PASS" if not failures else "FAIL"), {"wired": True, "file_count": file_count, "dirty_count": len(dirty)}, failures
 
 
-def s02_abi_and_fallback(target: Path, ctx: dict[str, Any]) -> tuple[bool, dict[str, Any], list[str]]:
+def s02_abi_and_fallback(target: Path, ctx: dict[str, Any]) -> tuple[str, dict[str, Any], list[str]]:
     failures: list[str] = []
-    so_files = sorted(target.rglob("*.so"))
+    so_files = [
+        p for p in sorted(target.rglob("*"))
+        if p.is_file() and (p.suffix in {".so", ".dylib"} or ".so." in p.name)
+        and not any(part in SKIP_DIRS for part in p.parts)
+    ]
+    readelf_bin = shutil.which("readelf")
+    otool_bin = shutil.which("otool")
     max_glibc = "NONE"
-    for so in so_files:
-        proc = run_cmd_isolated(["readelf", "-V", str(so)], cwd=target, timeout_s=15.0)
-        vers = sorted(set(re.findall(r"GLIBC_(\d+\.\d+)", proc.stdout)))
-        if vers:
-            vers.sort(key=lambda v: tuple(int(x) for x in v.split(".")))
-            max_glibc = f"GLIBC_{vers[-1]}"
-            if tuple(int(x) for x in vers[-1].split(".")) > (2, 34):
-                failures.append(f"{so.name} requires {max_glibc} > GLIBC_2.34")
-    return not failures, {"so_count": len(so_files), "max_glibc": max_glibc}, failures
+    abi_tool = "none"
+
+    if so_files and readelf_bin:
+        abi_tool = "readelf"
+        max_ver_tuple = (0, 0)
+        ceiling = tuple(int(x) for x in str(ctx.get("glibc_ceiling", "2.34")).split("."))
+        for so in so_files:
+            proc = run_cmd_isolated([readelf_bin, "-V", str(so)], cwd=target, timeout_s=15.0)
+            vers = [tuple(int(x) for x in v.split(".")) for v in set(re.findall(r"GLIBC_(\d+\.\d+)", proc.stdout))]
+            if vers:
+                top = max(vers)
+                if top > max_ver_tuple:
+                    max_ver_tuple = top
+                    max_glibc = f"GLIBC_{top[0]}.{top[1]}"
+                if top > ceiling:
+                    failures.append(f"{so.name} requires GLIBC_{top[0]}.{top[1]} > GLIBC_{ceiling[0]}.{ceiling[1]}")
+    elif so_files and otool_bin:
+        abi_tool = "otool"
+        for so in so_files:
+            proc = run_cmd_isolated([otool_bin, "-L", str(so)], cwd=target, timeout_s=15.0)
+            if proc.returncode != 0:
+                failures.append(f"otool -L failed on {so.name}: {proc.stderr[:200]}")
+
+    return (
+        ("PASS" if not failures else "FAIL"),
+        {"wired": True, "so_count": len(so_files), "abi_tool": abi_tool, "max_glibc": max_glibc},
+        failures,
+    )
 
 
-def s03_unit_tests(target: Path, ctx: dict[str, Any]) -> tuple[bool, dict[str, Any], list[str]]:
+def s03_unit_tests(target: Path, ctx: dict[str, Any]) -> tuple[str, dict[str, Any], list[str]]:
     pytest_cmd = ctx.get("pytest_cmd")
     if not pytest_cmd:
-        return True, {"skipped_unconfigured": True}, []
+        return "UNWIRED", {"wired": False, "note": "Pass --pytest-cmd or configure S03 in --slices-config"}, []
     src_dir = target / "src" if (target / "src").is_dir() else target
     proc = run_cmd_isolated(
         pytest_cmd,
         cwd=Path(ctx["project_root"]),
-        timeout_s=180.0,
+        timeout_s=float(ctx.get("pytest_timeout_s", 180.0)),
         extra_env={"PYTHONPATH": str(src_dir)},
     )
     ok = proc.returncode == 0
-    failures = [] if ok else [f"pytest exited {proc.returncode}: {proc.stdout[-350:]} {proc.stderr[-350:]}"]
-    return ok, {"returncode": proc.returncode}, failures
+    failures = [] if ok else [f"unit tests exited {proc.returncode}: {proc.stdout[-350:]} {proc.stderr[-350:]}"]
+    return ("PASS" if ok else "FAIL"), {"wired": True, "returncode": proc.returncode}, failures
 
 
-def _placeholder_pass(slice_tag: str) -> Callable[[Path, dict[str, Any]], tuple[bool, dict[str, Any], list[str]]]:
-    def _fn(target: Path, ctx: dict[str, Any]) -> tuple[bool, dict[str, Any], list[str]]:
-        if ctx.get("require_all_wired", False):
-            return False, {"wired": False}, [f"{slice_tag} hook not yet wired for this project"]
-        return True, {"wired": False, "note": "Wire domain benchmark in swarm16_verifier.py"}, []
+def make_declarative_slice(
+    slice_id: str,
+    spec: dict[str, Any] | None,
+) -> Callable[[Path, dict[str, Any]], tuple[str, dict[str, Any], list[str]]]:
+    """Build either an explicit UNWIRED marker or a command-driven verification slice."""
+    if not spec or not spec.get("cmd"):
+        def _unwired(_target: Path, _ctx: dict[str, Any]) -> tuple[str, dict[str, Any], list[str]]:
+            return "UNWIRED", {"wired": False, "note": f"Configure '{slice_id}' in --slices-config or SLICE_REGISTRY"}, []
+        return _unwired
 
-    return _fn
+    def _wired(target: Path, ctx: dict[str, Any]) -> tuple[str, dict[str, Any], list[str]]:
+        src_dir = target / "src" if (target / "src").is_dir() else target
+        cmd_str = str(spec["cmd"]).format(
+            target=str(target),
+            src=str(src_dir),
+            project_root=str(ctx["project_root"]),
+        )
+        cmd_list = shlex.split(cmd_str)
+        timeout_s = float(spec.get("timeout_s", 180.0))
+        cwd = Path(str(spec.get("cwd", ctx["project_root"])).format(
+            target=str(target), project_root=str(ctx["project_root"])
+        ))
+        proc = run_cmd_isolated(cmd_list, cwd=cwd, timeout_s=timeout_s, extra_env={"PYTHONPATH": str(src_dir)})
+        failures: list[str] = []
+        metrics: dict[str, Any] = {"wired": True, "returncode": proc.returncode}
+
+        expect_rc = int(spec.get("expect_returncode", 0))
+        if proc.returncode != expect_rc:
+            failures.append(
+                f"cmd exited {proc.returncode} (expected {expect_rc}): "
+                f"{proc.stdout[-250:]} {proc.stderr[-250:]}"
+            )
+
+        combined_out = proc.stdout + "\n" + proc.stderr
+        if spec.get("metric_regex"):
+            m = re.search(str(spec["metric_regex"]), combined_out)
+            if not m:
+                failures.append(f"metric_regex {spec['metric_regex']!r} not found in output")
+            else:
+                val = float(m.group(1))
+                metrics["score"] = val
+                if "min_score" in spec and val < float(spec["min_score"]):
+                    failures.append(f"score {val} < min_score {spec['min_score']}")
+                if "max_score" in spec and val > float(spec["max_score"]):
+                    failures.append(f"score {val} > max_score {spec['max_score']}")
+
+        if spec.get("json_stdout"):
+            try:
+                parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+                if isinstance(parsed, dict):
+                    metrics.update(parsed)
+            except Exception as exc:
+                failures.append(f"failed to parse json_stdout: {exc}")
+
+        if spec.get("per_case_json_file"):
+            pc_path = Path(str(spec["per_case_json_file"]).format(
+                target=str(target), project_root=str(ctx["project_root"])
+            ))
+            if pc_path.is_file():
+                metrics["per_case"] = json.loads(pc_path.read_text(encoding="utf-8"))
+
+        return ("PASS" if not failures else "FAIL"), metrics, failures
+
+    return _wired
 
 
-SLICE_REGISTRY: list[tuple[str, str, Callable[[Path, dict[str, Any]], tuple[bool, dict[str, Any], list[str]]]]] = [
-    ("S01_upload_compliance", "Static Compliance, Hygiene & Manifest Parity", s01_upload_compliance),
-    ("S02_abi_and_fallback", "Binary ABI Ceiling & Pure Fallback Path", s02_abi_and_fallback),
-    ("S03_unit_tests", "Core Unit Test Suite", s03_unit_tests),
-    ("S04_determinism_coldstart", "1c==2c Determinism, Cold-Start & Streaming", _placeholder_pass("S04")),
-    ("S05_unseen_holdout", "Unseen Holdout Generalization (0 Regressions)", _placeholder_pass("S05")),
-    ("S06_adversarial_stress", "Adversarial Edge-Case & Boundary Stress", _placeholder_pass("S06")),
-    ("S07_blind_shift", "Distribution-Shifted Blind Suite", _placeholder_pass("S07")),
-    ("S08_causal_2x2_ablation", "2x2 Counterfactual Module Causal Ablation", _placeholder_pass("S08")),
-    ("S09_config_env_matrix", "Runtime Flag / Environment Combination Matrix", _placeholder_pass("S09")),
-    ("S10_hostile_faults", "Hostile Dependency / Network Fault Injection", _placeholder_pass("S10")),
-    ("S11_ratelimit_spans", "Production Rate-Limit Per-Item Latency Spans", _placeholder_pass("S11")),
-    ("S12_protocol_selfheal", "Protocol Error (HTTP 400 / Noise) Self-Healing", _placeholder_pass("S12")),
-    ("S13_mega_scale_stability", "10x Mega-Scale Ceiling & 3x Repeat Stability", _placeholder_pass("S13")),
-    ("S14_inloop_authenticity", "Stateless In-Memory Learning Authenticity Audit", _placeholder_pass("S14")),
-    ("S15_offline_container", "Offline (--network=none) Container Dual-Entrypoint", _placeholder_pass("S15")),
-    ("S16_container_h2h_score", "Production-Quota Multi-Version Container H2H", _placeholder_pass("S16")),
+DEFAULT_SLICE_SPECS: list[tuple[str, str]] = [
+    ("S01_upload_compliance", "Static Compliance, Hygiene & Manifest Parity"),
+    ("S02_abi_and_fallback", "Binary ABI Ceiling & Pure Fallback Path"),
+    ("S03_unit_tests", "Core Unit Test Suite"),
+    ("S04_determinism_coldstart", "1c==2c Determinism, Cold-Start & Streaming"),
+    ("S05_unseen_holdout", "Unseen Holdout Generalization (0 Regressions)"),
+    ("S06_adversarial_stress", "Adversarial Edge-Case & Boundary Stress"),
+    ("S07_blind_shift", "Distribution-Shifted Blind Suite"),
+    ("S08_causal_2x2_ablation", "2x2 Counterfactual Module Causal Ablation"),
+    ("S09_config_env_matrix", "Runtime Flag / Environment Combination Matrix"),
+    ("S10_hostile_faults", "Hostile Dependency / Network Fault Injection"),
+    ("S11_ratelimit_spans", "Production Rate-Limit Per-Item Latency Spans"),
+    ("S12_protocol_selfheal", "Protocol Error (HTTP 400 / Noise) Self-Healing"),
+    ("S13_mega_scale_stability", "10x Mega-Scale Ceiling & 3x Repeat Stability"),
+    ("S14_inloop_authenticity", "Stateless In-Memory Learning Authenticity Audit"),
+    ("S15_offline_container", "Offline (--network=none) Container Dual-Entrypoint"),
+    ("S16_container_h2h_score", "Production-Quota Multi-Version Container H2H"),
 ]
+
+
+def build_registry(
+    slices_cfg: dict[str, dict[str, Any]],
+) -> list[tuple[str, str, Callable[[Path, dict[str, Any]], tuple[str, dict[str, Any], list[str]]]]]:
+    reg = []
+    for sid, sname in DEFAULT_SLICE_SPECS:
+        custom = slices_cfg.get(sid) or next(
+            (v for k, v in slices_cfg.items() if sid.startswith(k)), None
+        )
+        if custom and custom.get("cmd"):
+            fn = make_declarative_slice(sid, custom)
+        elif sid == "S01_upload_compliance":
+            fn = s01_upload_compliance
+        elif sid == "S02_abi_and_fallback":
+            fn = s02_abi_and_fallback
+        elif sid == "S03_unit_tests":
+            fn = s03_unit_tests
+        else:
+            fn = make_declarative_slice(sid, None)
+        reg.append((sid, sname, fn))
+    return reg
 
 
 def _execute_slice(
     slice_id: str,
     name: str,
-    fn: Callable[[Path, dict[str, Any]], tuple[bool, dict[str, Any], list[str]]],
+    fn: Callable[[Path, dict[str, Any]], tuple[str, dict[str, Any], list[str]]],
     target: Path,
     ctx: dict[str, Any],
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     try:
-        passed, metrics, failures = fn(target, ctx)
+        status, metrics, failures = fn(target, ctx)
     except subprocess.TimeoutExpired as exc:
-        passed, metrics, failures = (
-            False,
-            {"infra_timeout": True},
+        status, metrics, failures = (
+            "FAIL",
+            {"wired": True, "infra_timeout": True},
             [f"INFRA_TIMEOUT after {exc.timeout}s: {exc.cmd}"],
         )
     except Exception as exc:
-        passed, metrics, failures = False, {}, [f"Unhandled exception: {type(exc).__name__}: {exc}"]
+        status, metrics, failures = "FAIL", {"wired": True}, [f"Unhandled exception: {type(exc).__name__}: {exc}"]
+
+    allow_unwired: set[str] = ctx["allow_unwired_prefixes"]
+    mode = ctx["mode"]
+    is_exempt = any(slice_id.startswith(pref) for pref in allow_unwired)
+
+    if status == "UNWIRED":
+        if mode == "promote" and not is_exempt:
+            passed = False
+            failures = list(failures) + [
+                f"{slice_id} is UNWIRED in --mode=promote (wire via --slices-config or exempt via --allow-unwired)"
+            ]
+        else:
+            passed = True
+    else:
+        passed = status == "PASS"
+
     return {
         "slice_id": slice_id,
         "name": name,
-        "passed": bool(passed),
+        "status": status,
+        "wired": bool(metrics.get("wired", status != "UNWIRED")),
+        "passed": passed,
         "wall_s": round(time.perf_counter() - t0, 4),
         "metrics": metrics,
         "failures": failures,
@@ -175,7 +306,7 @@ def _execute_slice(
 
 
 def _run_batch(
-    batch: list[tuple[str, str, Callable[[Path, dict[str, Any]], tuple[bool, dict[str, Any], list[str]]]]],
+    batch: list[tuple[str, str, Callable[[Path, dict[str, Any]], tuple[str, dict[str, Any], list[str]]]]],
     target: Path,
     ctx: dict[str, Any],
     workers: int,
@@ -195,19 +326,19 @@ def extract_coaching_artifacts(
     ordered_slices: dict[str, dict[str, Any]],
     *,
     short_circuited: bool,
+    direction: str,
 ) -> dict[str, Any]:
-    """OpenEvolve side-channel `artifacts` extractor for contrastive feedback."""
     failed_briefs = []
+    unwired_ids = []
     infra_suspects = []
-    slowest_slices = sorted(
-        ((r["wall_s"], sid) for sid, r in ordered_slices.items()),
-        reverse=True,
-    )[:5]
+    slowest_slices = sorted(((r["wall_s"], sid) for sid, r in ordered_slices.items()), reverse=True)[:5]
     per_case_merged: dict[str, float] = {}
 
     for sid, r in ordered_slices.items():
+        if r["status"] == "UNWIRED":
+            unwired_ids.append(sid)
         if not r["passed"]:
-            failed_briefs.append({"slice_id": sid, "failures": r["failures"][:3]})
+            failed_briefs.append({"slice_id": sid, "status": r["status"], "failures": r["failures"][:3]})
             if r["metrics"].get("infra_timeout"):
                 infra_suspects.append(sid)
         pc = r["metrics"].get("per_case")
@@ -218,9 +349,17 @@ def extract_coaching_artifacts(
                 except (TypeError, ValueError):
                     pass
 
-    worst_cases = sorted(per_case_merged.items(), key=lambda kv: kv[1])[:5]
+    # Direction-aware worst-case sorting (Fixes Bug #4b: minimize picks highest loss/latency!)
+    worst_cases = sorted(
+        per_case_merged.items(),
+        key=lambda kv: kv[1],
+        reverse=(direction == "minimize"),
+    )[:5]
+
     return {
         "short_circuited": short_circuited,
+        "direction": direction,
+        "unwired_slices": unwired_ids,
         "infra_fault_slices": infra_suspects,
         "recommended_ledger_status": (
             "INFRA_SKIP"
@@ -234,19 +373,23 @@ def extract_coaching_artifacts(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="16-Slice Parallel Red-Team Verifier v1.2")
+    ap = argparse.ArgumentParser(description="16-Slice Parallel Red-Team Verifier v1.3")
     ap.add_argument("--target", required=True, help="Candidate code directory to verify (read-only)")
     ap.add_argument("--project-root", default=".", help="Project root directory")
-    ap.add_argument("--pytest-cmd", default="", help="Optional pytest command string")
-    ap.add_argument("--workers", type=int, default=16, help="Parallel slice workers (default: 16)")
+    ap.add_argument("--slices-config", default="", help="Declarative JSON mapping slice_id -> command/thresholds")
+    ap.add_argument("--pytest-cmd", default="", help="Optional unit test command string")
+    ap.add_argument("--direction", choices=("maximize", "minimize"), default="maximize")
+    ap.add_argument("--glibc-ceiling", default="2.34")
     ap.add_argument(
-        "--tier",
-        choices=("full", "smoke", "cascade"),
-        default="full",
-        help="OpenEvolve evaluation tier: smoke (S01..S04), cascade (smoke -> full), or full",
+        "--mode",
+        choices=("dev", "promote"),
+        default="dev",
+        help="dev allows UNWIRED slices while scaffolding; promote fails any non-exempt UNWIRED slice",
     )
+    ap.add_argument("--allow-unwired", default="", help="Comma-separated slice prefixes exempted in --mode=promote")
+    ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--tier", choices=("full", "smoke", "cascade"), default="full")
     ap.add_argument("--slices", default="", help="Optional comma-separated slice ID prefixes")
-    ap.add_argument("--require-all-wired", action="store_true")
     ap.add_argument("--out", default="", help="Output JSON verdict path")
     args = ap.parse_args()
 
@@ -255,16 +398,23 @@ def main() -> int:
         print(f"[ERROR] --target directory not found: {target}", file=sys.stderr)
         return 2
 
+    slices_cfg: dict[str, dict[str, Any]] = {}
+    if args.slices_config:
+        slices_cfg = json.loads(Path(args.slices_config).read_text(encoding="utf-8"))
+
+    registry = build_registry(slices_cfg)
     ctx: dict[str, Any] = {
         "project_root": str(Path(args.project_root).resolve()),
-        "pytest_cmd": args.pytest_cmd.split() if args.pytest_cmd.strip() else [],
-        "require_all_wired": args.require_all_wired,
+        "pytest_cmd": shlex.split(args.pytest_cmd) if args.pytest_cmd.strip() else [],
+        "glibc_ceiling": args.glibc_ceiling,
+        "mode": args.mode,
+        "allow_unwired_prefixes": {s.strip() for s in args.allow_unwired.split(",") if s.strip()},
     }
 
     prefixes = tuple(s.strip() for s in args.slices.split(",") if s.strip())
     selected = [
         (sid, sname, sfn)
-        for sid, sname, sfn in SLICE_REGISTRY
+        for sid, sname, sfn in registry
         if not prefixes or sid.startswith(prefixes)
     ]
     if args.tier == "smoke":
@@ -290,17 +440,25 @@ def main() -> int:
 
     ordered_slices = {sid: results_by_id[sid] for sid, _, _ in selected if sid in results_by_id}
     failed_slices = [sid for sid, r in ordered_slices.items() if not r["passed"]]
-    coaching = extract_coaching_artifacts(ordered_slices, short_circuited=short_circuited)
+    wired_passed = sum(1 for r in ordered_slices.values() if r["passed"] and r["wired"])
+    unwired_count = sum(1 for r in ordered_slices.values() if r["status"] == "UNWIRED")
+    coaching = extract_coaching_artifacts(
+        ordered_slices, short_circuited=short_circuited, direction=args.direction
+    )
 
     verdict = {
-        "schema_version": "dual-swarm-16slice-v1.2",
+        "schema_version": "dual-swarm-16slice-v1.3",
         "timestamp_utc": utc_now(),
         "target": str(target),
+        "mode": args.mode,
         "tier": args.tier,
+        "direction": args.direction,
         "short_circuited": short_circuited,
         "total_wall_s": round(time.perf_counter() - t_start, 4),
         "all_passed": len(failed_slices) == 0,
-        "passed_count": len(ordered_slices) - len(failed_slices),
+        "wired_passed_count": wired_passed,
+        "unwired_count": unwired_count,
+        "failed_count": len(failed_slices),
         "total_slices": len(ordered_slices),
         "failed_slices": failed_slices,
         "coaching_artifacts": coaching,
@@ -314,9 +472,9 @@ def main() -> int:
 
     status_str = "PASS" if verdict["all_passed"] else "FAIL"
     print(
-        f"=== SWARM-16 v1.2 [{status_str}] tier={args.tier} short_circuit={short_circuited} "
-        f"{verdict['passed_count']}/{verdict['total_slices']} passed in {verdict['total_wall_s']:.3f}s "
-        f"(ledger_hint={coaching['recommended_ledger_status']}) ==="
+        f"=== SWARM-16 v1.3 [{status_str}] mode={args.mode} tier={args.tier} "
+        f"wired_pass={wired_passed} unwired={unwired_count} failed={len(failed_slices)} "
+        f"in {verdict['total_wall_s']:.3f}s (ledger_hint={coaching['recommended_ledger_status']}) ==="
     )
     return 0 if verdict["all_passed"] else 1
 

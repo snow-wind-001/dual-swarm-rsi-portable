@@ -1,8 +1,8 @@
 interface:
-  display_name: "Dual-Swarm & Auto-RSI Ratchet"
-  short_description: "Orthogonal exploration swarm + 16-slice red-team ratchet"
+  display_name: "Dual-Swarm & DGM/Dream-RSI Ratchet (v1.2)"
+  short_description: "DGM anti-collapse + per-case gate + 16-slice red-team swarm"
   brand_color: "#0F766E"
-  default_prompt: "Use $dual-swarm-rsi to optimize this project with disjoint exploration lanes and a 16-slice zero-regression verification ratchet."
+  default_prompt: "Use $dual-swarm-rsi to optimize this project with DGM anti-collapse exploration lanes, OpenEvolve cascade checks, and a 16-slice zero-regression ratchet."
 
 policy:
   allow_implicit_invocation: true

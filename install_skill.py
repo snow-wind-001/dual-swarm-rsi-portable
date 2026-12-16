@@ -54,8 +54,9 @@ def verify_bundle() -> None:
     openai_yaml = SKILL_SRC / "agents" / "openai.yaml"
     boot_py = SKILL_SRC / "scripts" / "bootstrap_dual_swarm.py"
     s16_py = SKILL_SRC / "scripts" / "swarm16_harness_template.py"
+    p2_recipe = SKILL_SRC / "references" / "inner-loop-fast-slow-recipes.md"
 
-    for req in (skill_md, openai_yaml, boot_py, s16_py):
+    for req in (skill_md, openai_yaml, boot_py, s16_py, p2_recipe):
         if not req.is_file():
             raise RuntimeError(f"Required bundle file missing: {req}")
 
@@ -181,8 +182,14 @@ def main() -> int:
                 installed.append(f"[codex]  {dst}")
             elif tgt == "agents":
                 dst = home / ".agents" / "skills" / SKILL_NAME
-                _install_dir(SKILL_SRC, dst, args.mode)
-                installed.append(f"[agents] {dst}")
+                agy_dst = home / ".gemini" / "config" / "skills" / SKILL_NAME
+                if "agy" in targets and agy_dst.exists():
+                    # Symlink to canonical AGY global dir so realpath deduplication holds
+                    _install_dir(agy_dst, dst, "symlink")
+                    installed.append(f"[agents] {dst} -> {agy_dst}")
+                else:
+                    _install_dir(SKILL_SRC, dst, args.mode)
+                    installed.append(f"[agents] {dst}")
             elif tgt == "claude":
                 claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR", home / ".claude"))
                 dst = claude_home / "skills" / SKILL_NAME

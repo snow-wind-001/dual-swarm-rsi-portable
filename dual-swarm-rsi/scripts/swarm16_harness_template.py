@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Universal 16-Slice Parallel Red-Team Verification & Guidance Harness Skeleton.
+"""Universal 16-Slice Parallel Red-Team Verifier v1.2 (OpenEvolve Cascade + Coaching Artifacts).
 
-Copy this template into `<project>/tools/swarm16_verifier.py` and customize the
-domain-specific command/metric hooks inside `SLICE_REGISTRY`.
+Copy into `<project>/tools/swarm16_verifier.py` and customize domain hooks in `SLICE_REGISTRY`.
 
-Guarantees:
+v1.2 Features:
   - Strictly read-only on candidate code (`PYTHONDONTWRITEBYTECODE=1`).
-  - Runs all 16 independent falsification slices concurrently (`max_workers=16`).
-  - Emits a structured JSON verdict (`Single Source of Truth`) with exact timings,
-    metrics, failures, and ranked coaching hints.
+  - OpenEvolve Two-Tier Cascade (`--tier cascade|smoke|full`):
+      * `smoke`: runs fast gatekeeper slices (`S01`..`S04`) in <2s.
+      * `cascade`: runs `smoke` first and short-circuits `S05`..`S16` immediately on failure.
+      * `full`: runs all 16 independent falsification slices concurrently (`--workers 16`).
+  - Side-channel `coaching_artifacts` extraction (failed slice summaries, slowest/worst cases,
+    and fragile cases for RSIAgent DRS deep targeting).
 """
 
 from __future__ import annotations
@@ -33,13 +35,19 @@ SECRET_PATTERNS = (
     re.compile(r"\b" + "AKIA" + r"[0-9A-Z]{16}\b"),
 )
 
+SMOKE_SLICE_PREFIXES = ("S01_", "S02_", "S03_", "S04_")
+
 
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
-def run_cmd_isolated(cmd: list[str], cwd: Path, timeout_s: float = 120.0,
-                     extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def run_cmd_isolated(
+    cmd: list[str],
+    cwd: Path,
+    timeout_s: float = 120.0,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if extra_env:
@@ -55,15 +63,13 @@ def run_cmd_isolated(cmd: list[str], cwd: Path, timeout_s: float = 120.0,
     )
 
 
-# ---------------------------------------------------------------------------
-# Slice Implementations (Customize domain assertions per project)
-# Return `(passed: bool, metrics: dict[str, Any], failures: list[str])`
-# ---------------------------------------------------------------------------
-
-
 def s01_upload_compliance(target: Path, ctx: dict[str, Any]) -> tuple[bool, dict[str, Any], list[str]]:
     failures: list[str] = []
-    dirty = [str(p.relative_to(target)) for p in target.rglob("*") if p.name == "__pycache__" or p.suffix == ".pyc"]
+    dirty = [
+        str(p.relative_to(target))
+        for p in target.rglob("*")
+        if p.name == "__pycache__" or p.suffix == ".pyc"
+    ]
     if dirty:
         failures.append(f"bytecode/cache artifacts present: {dirty[:5]}")
     secret_hits: list[str] = []
@@ -107,16 +113,16 @@ def s03_unit_tests(target: Path, ctx: dict[str, Any]) -> tuple[bool, dict[str, A
         extra_env={"PYTHONPATH": str(src_dir)},
     )
     ok = proc.returncode == 0
-    failures = [] if ok else [f"pytest exited {proc.returncode}: {proc.stdout[-400:]} {proc.stderr[-400:]}"]
+    failures = [] if ok else [f"pytest exited {proc.returncode}: {proc.stdout[-350:]} {proc.stderr[-350:]}"]
     return ok, {"returncode": proc.returncode}, failures
 
 
 def _placeholder_pass(slice_tag: str) -> Callable[[Path, dict[str, Any]], tuple[bool, dict[str, Any], list[str]]]:
-    """Template hook for project-specific benchmark/falsification slices."""
     def _fn(target: Path, ctx: dict[str, Any]) -> tuple[bool, dict[str, Any], list[str]]:
         if ctx.get("require_all_wired", False):
             return False, {"wired": False}, [f"{slice_tag} hook not yet wired for this project"]
         return True, {"wired": False, "note": "Wire domain benchmark in swarm16_verifier.py"}, []
+
     return _fn
 
 
@@ -150,31 +156,97 @@ def _execute_slice(
     t0 = time.perf_counter()
     try:
         passed, metrics, failures = fn(target, ctx)
+    except subprocess.TimeoutExpired as exc:
+        passed, metrics, failures = (
+            False,
+            {"infra_timeout": True},
+            [f"INFRA_TIMEOUT after {exc.timeout}s: {exc.cmd}"],
+        )
     except Exception as exc:
         passed, metrics, failures = False, {}, [f"Unhandled exception: {type(exc).__name__}: {exc}"]
-    wall_s = round(time.perf_counter() - t0, 4)
     return {
         "slice_id": slice_id,
         "name": name,
         "passed": bool(passed),
-        "wall_s": wall_s,
+        "wall_s": round(time.perf_counter() - t0, 4),
         "metrics": metrics,
         "failures": failures,
     }
 
 
+def _run_batch(
+    batch: list[tuple[str, str, Callable[[Path, dict[str, Any]], tuple[bool, dict[str, Any], list[str]]]]],
+    target: Path,
+    ctx: dict[str, Any],
+    workers: int,
+) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not batch:
+        return out
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(batch)))) as pool:
+        futs = {pool.submit(_execute_slice, sid, sname, sfn, target, ctx): sid for sid, sname, sfn in batch}
+        for fut in concurrent.futures.as_completed(futs):
+            res = fut.result()
+            out[res["slice_id"]] = res
+    return out
+
+
+def extract_coaching_artifacts(
+    ordered_slices: dict[str, dict[str, Any]],
+    *,
+    short_circuited: bool,
+) -> dict[str, Any]:
+    """OpenEvolve side-channel `artifacts` extractor for contrastive feedback."""
+    failed_briefs = []
+    infra_suspects = []
+    slowest_slices = sorted(
+        ((r["wall_s"], sid) for sid, r in ordered_slices.items()),
+        reverse=True,
+    )[:5]
+    per_case_merged: dict[str, float] = {}
+
+    for sid, r in ordered_slices.items():
+        if not r["passed"]:
+            failed_briefs.append({"slice_id": sid, "failures": r["failures"][:3]})
+            if r["metrics"].get("infra_timeout"):
+                infra_suspects.append(sid)
+        pc = r["metrics"].get("per_case")
+        if isinstance(pc, dict):
+            for k, v in pc.items():
+                try:
+                    per_case_merged[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    pass
+
+    worst_cases = sorted(per_case_merged.items(), key=lambda kv: kv[1])[:5]
+    return {
+        "short_circuited": short_circuited,
+        "infra_fault_slices": infra_suspects,
+        "recommended_ledger_status": (
+            "INFRA_SKIP"
+            if infra_suspects and len(infra_suspects) == len(failed_briefs)
+            else ("PASS" if not failed_briefs else "REJECT")
+        ),
+        "failed_slice_briefs": failed_briefs,
+        "slowest_slices": [{"slice_id": sid, "wall_s": w} for w, sid in slowest_slices],
+        "worst_or_fragile_cases": [{"case_id": k, "score": v} for k, v in worst_cases],
+    }
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="16-Slice Parallel Red-Team Verifier")
+    ap = argparse.ArgumentParser(description="16-Slice Parallel Red-Team Verifier v1.2")
     ap.add_argument("--target", required=True, help="Candidate code directory to verify (read-only)")
     ap.add_argument("--project-root", default=".", help="Project root directory")
-    ap.add_argument("--pytest-cmd", default="", help="Optional pytest command string, e.g. 'python3 -m pytest -q'")
+    ap.add_argument("--pytest-cmd", default="", help="Optional pytest command string")
     ap.add_argument("--workers", type=int, default=16, help="Parallel slice workers (default: 16)")
     ap.add_argument(
-        "--slices",
-        default="",
-        help="Optional comma-separated slice ID prefixes to run as a shard (e.g. 'S01,S02,S03,S04')",
+        "--tier",
+        choices=("full", "smoke", "cascade"),
+        default="full",
+        help="OpenEvolve evaluation tier: smoke (S01..S04), cascade (smoke -> full), or full",
     )
-    ap.add_argument("--require-all-wired", action="store_true", help="Fail unwired placeholder slices")
+    ap.add_argument("--slices", default="", help="Optional comma-separated slice ID prefixes")
+    ap.add_argument("--require-all-wired", action="store_true")
     ap.add_argument("--out", default="", help="Output JSON verdict path")
     args = ap.parse_args()
 
@@ -190,37 +262,48 @@ def main() -> int:
     }
 
     prefixes = tuple(s.strip() for s in args.slices.split(",") if s.strip())
-    selected_registry = [
+    selected = [
         (sid, sname, sfn)
         for sid, sname, sfn in SLICE_REGISTRY
         if not prefixes or sid.startswith(prefixes)
     ]
-    if not selected_registry:
-        print(f"[ERROR] No slices matched --slices={args.slices!r}", file=sys.stderr)
+    if args.tier == "smoke":
+        selected = [x for x in selected if x[0].startswith(SMOKE_SLICE_PREFIXES)]
+    if not selected:
+        print("[ERROR] No slices matched selection filters", file=sys.stderr)
         return 2
 
     t_start = time.perf_counter()
+    short_circuited = False
     results_by_id: dict[str, dict[str, Any]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.workers, len(selected_registry)))) as pool:
-        fut_map = {
-            pool.submit(_execute_slice, sid, sname, sfn, target, ctx): sid
-            for sid, sname, sfn in selected_registry
-        }
-        for fut in concurrent.futures.as_completed(fut_map):
-            res = fut.result()
-            results_by_id[res["slice_id"]] = res
 
-    ordered_slices = {sid: results_by_id[sid] for sid, _, _ in selected_registry}
+    if args.tier == "cascade":
+        smoke_batch = [x for x in selected if x[0].startswith(SMOKE_SLICE_PREFIXES)]
+        heavy_batch = [x for x in selected if not x[0].startswith(SMOKE_SLICE_PREFIXES)]
+        results_by_id.update(_run_batch(smoke_batch, target, ctx, args.workers))
+        if any(not r["passed"] for r in results_by_id.values()):
+            short_circuited = True
+        else:
+            results_by_id.update(_run_batch(heavy_batch, target, ctx, args.workers))
+    else:
+        results_by_id.update(_run_batch(selected, target, ctx, args.workers))
+
+    ordered_slices = {sid: results_by_id[sid] for sid, _, _ in selected if sid in results_by_id}
     failed_slices = [sid for sid, r in ordered_slices.items() if not r["passed"]]
+    coaching = extract_coaching_artifacts(ordered_slices, short_circuited=short_circuited)
+
     verdict = {
-        "schema_version": "dual-swarm-16slice-v1",
+        "schema_version": "dual-swarm-16slice-v1.2",
         "timestamp_utc": utc_now(),
         "target": str(target),
+        "tier": args.tier,
+        "short_circuited": short_circuited,
         "total_wall_s": round(time.perf_counter() - t_start, 4),
         "all_passed": len(failed_slices) == 0,
         "passed_count": len(ordered_slices) - len(failed_slices),
         "total_slices": len(ordered_slices),
         "failed_slices": failed_slices,
+        "coaching_artifacts": coaching,
         "slices": ordered_slices,
     }
 
@@ -231,8 +314,9 @@ def main() -> int:
 
     status_str = "PASS" if verdict["all_passed"] else "FAIL"
     print(
-        f"=== SWARM-16 [{status_str}] {verdict['passed_count']}/{verdict['total_slices']} slices passed "
-        f"in {verdict['total_wall_s']:.3f}s (failed={failed_slices}) ==="
+        f"=== SWARM-16 v1.2 [{status_str}] tier={args.tier} short_circuit={short_circuited} "
+        f"{verdict['passed_count']}/{verdict['total_slices']} passed in {verdict['total_wall_s']:.3f}s "
+        f"(ledger_hint={coaching['recommended_ledger_status']}) ==="
     )
     return 0 if verdict["all_passed"] else 1
 

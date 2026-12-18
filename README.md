@@ -1,18 +1,16 @@
-# `dual-swarm-rsi` Portable Multi-Harness Skill Bundle (v1.3.0)
+# `dual-swarm-rsi` Portable Multi-Harness Skill Bundle (v1.4.0)
 
-工业级通用 **自动 RSI（递归自我改进）寻优 + “正交探索蜂群 × 16 路只读红队检测指导蜂群”双漏斗棘轮** 技能包（**v1.3.0 完备收口版**）。
+工业级通用 **目标对齐 + 统计显著性门禁 + 防坍缩自动 RSI 寻优 + 双蜂群棘轮** 技能包（**v1.4.0 实战复盘进化版**）。
 零第三方依赖（仅需 Python 3.10+ 标准库），原生兼容 **DeepSeek Harness (`DSH`)**、**OpenAI Codex CLI (`codex`)**、**Claude Code (`claude`)** 与 **Google Antigravity (`AGY`)**。
 
-## v1.3.0 核心能力与收口加固
+## v1.4.0 六大核心进化（源自 B05 与 RA Arena 真实实战复盘）
 
-1. **通用多核二维 MAP-Elites 自动寻优引擎（新增 `evolve_map_elites.py`）**：输入 JSON 参数空间与评估命令，自动在多核进程池上执行多岛 2D `Quality × Speed` MAP-Elites 交叉变异，自动继承 `quarantined_axes` 负记忆避障、内置逐样本不回退门控，并输出完整非支配 `pareto_front` 与双皇冠。
-2. **速度感知的边际效用与严格 DGM 状态机（修复纯提速误熔断与低分污染）**：
-   - 同时度量质量增益与纯延迟提速率（天花板质量下的连续提速冲刺绝不误触发 `CIRCUIT_BREAK_STOP`）；
-   - 严格区分 `PASS`（推进 `HEAD`，旧主干自动标记为 `FORMER_HEAD`）、`PARETO_PASS`（更快速度折中点进入 `pareto_front`）、`STEPPING_STONE`（`noise_leeway` 内容噪跳板）、`REJECT` 与 `INFRA_SKIP`（环境超时免误杀）。
-3. **大仓库防爆盘硬链接归档 + `flock` 并发文件锁**：自动忽略 `.venv`、`node_modules`、`target`、`build`、大模型权重及 `.dual_swarm_ignore`；不可变 DGM 归档快照间采用 SHA-256 校验硬链接共享未改动文件（节省 99% 磁盘），全程 `fcntl.flock` + 原子 `os.replace` 支持多红队分片高并发安全写入。
-4. **目录/Glob 通配白名单与跨轮次重切分**：`--lane "core=src/solver/**"` 支持在自有模块目录内自由新建辅助文件，并提供 `reconfigure-lanes` 在不丢失历史账本与 DGM 树的前提下跨轮次重划通道。
-5. **防假绿声明式 16 切片核验器（`swarm16_harness_template.py` v1.3）**：未接线切片显式标记为 `UNWIRED`（`--mode promote` 下强制拦截假 `16/16 PASS`）；支持 `--slices-config slices.json` 零改代码声明式接线；修复 `--direction minimize`（Loss/RMSE/延迟）最差难例排序方向，并兼容 Linux `readelf` 与 macOS `otool`。
-6. **EvoSkill 跨代衰减记忆（$0.85^{\Delta \text{gen}}$）**：经验卡片随 `HEAD` 世代演进自动衰减陈旧权重，`select-parent` 自动回显当前高权重活跃经验卡。
+1. **目标对齐与外部转化率熔断闸门（`align-objective` & `probe-transfer`）**：开工前强制量化真实评分公式中各维度的剩余分值杠杆，自动标记 `<5%` 份额的 **`LOW_LEVERAGE_TRAP`（低杠杆陷阱，严禁牺牲速度去换饱和质量分）** 与不可本地观测的主导轴（强制规划早期线上 A/B 探针）；当 `probe-transfer` 发现本地正增益对应外部零/负增益时，立即触发 `REALIGN_OBJECTIVE` 熔断。
+2. **随机/噪声环境的配对统计显著性门禁（`--eval-mode deterministic|stochastic|auto`）**：针对多局博弈、RL/RTS 对战与随机种子评测，支持多种子数组与 `case@seed` 配对输入，内置 **分块配对 Bootstrap 置信区间 + 精确二项符号检验**，同时继续对未改路径（`--anchor-cases`）执行 `1e-6` 确定性锚点锁死，彻底告别“被单种子运气平局卡死”。
+3. **负面证伪知识一等公民持久化 + 正面经验严格 `> 0` 门槛（`distill-lesson --kind positive|falsified`）**：正面规则门槛收紧为 `holdout_gain > 0`（剔除 0 增益废话）；被证伪的失败机制（`--kind falsified`）作为独立记忆永久写入 `.agents/dual-swarm-lessons.md` 的 **Section B: Falsified Mechanisms — DO NOT RE-TRY** 并在 `select-parent` 中自动警示。
+4. **独立治理裁定状态（`--status ADJUDICATED_PASS`）**：要求显式记录 `--adjudicator` 与 `--adjudication-evidence`，在不涂改历史门禁记录的前提下完成 `HEAD` 晋升与基线向量自动重锚。
+5. **预测校准账本（`predict-external` & `reconcile-external`）**：存在不可观测外部变量或校准锚点 `<2` 个时**硬性禁止输出点预测**，强制使用诚实区间，并在拿到真实成绩后自动计算区间覆盖率与乐观偏差预警（`optimism_bias_alert`）。
+6. **自适应轻量默认路径（`--profile auto|lite|full`）**：单泳道任务默认进入 `lite` 模式（`ledger-record` 直接快照单泳道，免去多余 `fuse` / `16-slice` 仪式成本）；多模块或连续参数空间任务无缝切换至 `full` 模式（多泳道融合 + 多核 2D MAP-Elites + 16 切片级联核验）。
 
 ## 一键安装 / 升级 / 卸载
 
@@ -20,10 +18,10 @@
 # 1. 一键全局安装/覆盖升级到全部四大平台（DSH + Codex + Claude Code + Antigravity + ~/.agents）
 python3 install_skill.py --targets all --scope global
 
-# 2. 安装到某个具体项目仓库内（随 Git 共享给团队）
+# 2. 安装到某个具体项目仓库内
 python3 install_skill.py --targets dsh,claude,agents --scope project --project-dir /path/to/your/repo
 
-# 3. 仅运行跨平台元数据与三大核心脚本自检
+# 3. 跨平台元数据与三大核心脚本自检
 python3 install_skill.py --verify-only
 
 # 4. 干净卸载

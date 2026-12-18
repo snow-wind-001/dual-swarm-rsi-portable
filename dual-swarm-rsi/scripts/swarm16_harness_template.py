@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Universal 16-Slice Parallel Red-Team Verifier v1.3 (Declarative Wiring + Strict Promote Mode).
+"""Universal 16-Slice Parallel Red-Team Verifier v1.4 (Declarative Wiring + Strict Promote Mode).
 
 v1.3 Upgrades over v1.2:
   1. Eliminates silent placeholder false-positives: unwired slices report `wired=False`,
@@ -373,7 +373,7 @@ def extract_coaching_artifacts(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="16-Slice Parallel Red-Team Verifier v1.3")
+    ap = argparse.ArgumentParser(description="16-Slice Parallel Red-Team Verifier v1.4")
     ap.add_argument("--target", required=True, help="Candidate code directory to verify (read-only)")
     ap.add_argument("--project-root", default=".", help="Project root directory")
     ap.add_argument("--slices-config", default="", help="Declarative JSON mapping slice_id -> command/thresholds")
@@ -447,7 +447,7 @@ def main() -> int:
     )
 
     verdict = {
-        "schema_version": "dual-swarm-16slice-v1.3",
+        "schema_version": "dual-swarm-16slice-v1.4",
         "timestamp_utc": utc_now(),
         "target": str(target),
         "mode": args.mode,
@@ -472,7 +472,7 @@ def main() -> int:
 
     status_str = "PASS" if verdict["all_passed"] else "FAIL"
     print(
-        f"=== SWARM-16 v1.3 [{status_str}] mode={args.mode} tier={args.tier} "
+        f"=== SWARM-16 v1.4 [{status_str}] mode={args.mode} tier={args.tier} "
         f"wired_pass={wired_passed} unwired={unwired_count} failed={len(failed_slices)} "
         f"in {verdict['total_wall_s']:.3f}s (ledger_hint={coaching['recommended_ledger_status']}) ==="
     )

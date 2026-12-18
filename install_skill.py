@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Universal Cross-Harness Installer, Uninstaller & Validator for `dual-swarm-rsi` (v1.3).
+"""Universal Cross-Harness Installer, Uninstaller & Validator for `dual-swarm-rsi` (v1.4).
 
 Supports installing/uninstalling globally or per-project across:
   - `agy`    : Google Antigravity (`~/.gemini/config/skills/dual-swarm-rsi`)
@@ -69,7 +69,7 @@ def parse_frontmatter_blocks(md_text: str) -> dict[str, str]:
 
 
 def verify_bundle() -> None:
-    """Validate v1.3 skill structure, multi-line frontmatter, DSH/Codex policy parity & all 3 scripts."""
+    """Validate v1.4 skill structure, multi-line frontmatter, DSH/Codex policy parity & all 3 scripts."""
     skill_md = SKILL_SRC / "SKILL.md"
     openai_yaml = SKILL_SRC / "agents" / "openai.yaml"
     boot_py = SKILL_SRC / "scripts" / "bootstrap_dual_swarm.py"
@@ -113,7 +113,7 @@ def verify_bundle() -> None:
         if proc.returncode != 0:
             raise RuntimeError(f"Helper script failed --help check: {script}\n{proc.stderr}")
 
-    print(f"=== VERIFY v1.3 [PASS] {SKILL_NAME} cross-harness metadata & 3 core scripts OK ===")
+    print(f"=== VERIFY v1.4 [PASS] {SKILL_NAME} cross-harness metadata & 3 core scripts OK ===")
 
 
 def _install_dir(src: Path, dst: Path, mode: str) -> None:
@@ -185,7 +185,7 @@ def _resolve_target_paths(tgt: str, scope: str, home: Path, proj: Path) -> tuple
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Install or uninstall dual-swarm-rsi v1.3 across coding agent harnesses")
+    ap = argparse.ArgumentParser(description="Install or uninstall dual-swarm-rsi v1.4 across coding agent harnesses")
     ap.add_argument("--targets", default="all", help="all, or comma-separated subset of agy,dsh,codex,claude,agents")
     ap.add_argument("--scope", choices=("global", "project"), default="global")
     ap.add_argument("--project-dir", default=".")
@@ -238,7 +238,7 @@ def main() -> int:
             _install_file(esrc, edst, args.mode)
             installed.append(f"[{tgt}:extra] {edst}")
 
-    print(f"=== INSTALL v1.3 [OK] scope={args.scope} mode={args.mode} ({len(installed)} items) ===")
+    print(f"=== INSTALL v1.4 [OK] scope={args.scope} mode={args.mode} ({len(installed)} items) ===")
     for line in installed:
         print(f"  {line}")
     return 0

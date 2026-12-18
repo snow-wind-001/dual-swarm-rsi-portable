@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Universal Zero-Dependency Multi-Core 2D MAP-Elites & Pareto RSI Optimizer (v1.3).
+"""Universal Zero-Dependency Multi-Core 2D MAP-Elites & Pareto RSI Optimizer (v1.4).
 
 Evolves numeric/discrete/categorical configuration & operator genomes over ANY
 real execution command (`--eval-cmd`) in parallel subprocesses, combining:
@@ -245,7 +245,7 @@ def compute_grid_cell(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Universal Multi-Core 2D MAP-Elites & Pareto RSI Optimizer v1.3")
+    ap = argparse.ArgumentParser(description="Universal Multi-Core 2D MAP-Elites & Pareto RSI Optimizer v1.4")
     ap.add_argument("--space-json", required=True, help="JSON parameter space definition")
     ap.add_argument("--eval-cmd", required=True, help="Command template containing {config_json}")
     ap.add_argument("--cwd", default=".", help="Working directory for --eval-cmd")
@@ -397,7 +397,7 @@ def main() -> int:
     )[0]
 
     report = {
-        "schema_version": "dual-swarm-map-elites-v1.3",
+        "schema_version": "dual-swarm-map-elites-v1.4",
         "timestamp_utc": utc_now(),
         "direction": args.direction,
         "total_evaluations": total_evals,
@@ -414,7 +414,7 @@ def main() -> int:
     out_p.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     print(
-        f"=== MAP-ELITES v1.3 [OK] evals={total_evals} elites={len(merged_grid)} "
+        f"=== MAP-ELITES v1.4 [OK] evals={total_evals} elites={len(merged_grid)} "
         f"pareto={len(pareto_front)} best_q={max_q_crown['quality']} fastest={max_s_crown['speed_s']}s ==="
     )
     return 0

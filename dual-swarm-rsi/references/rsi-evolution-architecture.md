@@ -1,47 +1,52 @@
-# Outer-Loop Automated RSI & Two-Funnel Ratchet Architecture (v1.3)
+# Outer-Loop Automated RSI, Objective Alignment & Statistical Gate Architecture (v1.4)
 
-This document specifies the **project-agnostic outer-loop evolution engine** powering `dual-swarm-rsi` v1.3, uniting **OpenEvolve**, **Darwin Gödel Machine (DGM)**, **Open-Dream-RSI**, **RSIAgent / JevRSI**, and **EvoSkill**. *(For injecting fast/slow async RSI inside an online Agent/solver target system itself, see [inner-loop-fast-slow-recipes.md](./inner-loop-fast-slow-recipes.md).)*
-
----
-
-## 1. OpenEvolve: Executable Multi-Core 2D MAP-Elites, Pareto Front & Cascade Eval
-
-1. **Executable 2D MAP-Elites Search (`scripts/evolve_map_elites.py`)**:
-   - Evolves `float`, `int`, and `choice` parameter genomes across multi-island `(Quality Bin × Speed Bin)` grids in parallel subprocesses (`--workers N`), automatically freezing `quarantined_axes` from `pareto_crowns.json` and extracting the exact non-dominated `pareto_front` plus Dual-Crowns (`max_quality_crown`, `max_speed_crown`).
-   - `pareto_crowns.json` also tracks up to 32 non-dominated `(quality, speed_s)` points across rounds (`PARETO_PASS`), preserving balanced trade-offs between quality and speed extremes.
-2. **Two-Tier Cascade Evaluation & Anti-Fake-Green (`--mode promote --tier cascade`)**:
-   - Tier-A (`smoke`: `S01`..`S04`) short-circuits broken candidates in seconds before launching heavy `S05`..`S16` slices.
-   - Unwired template slices report `status = "UNWIRED"` (`wired = False`); `--mode promote` fails any non-exempt unwired slice, eliminating false `16/16 PASS` claims, and `--slices-config` wires slices declaratively via JSON.
+`dual-swarm-rsi` v1.4 unites **Objective Leverage Alignment**, **Deterministic vs Paired Stochastic Hypothesis Testing**, **OpenEvolve**, **Darwin Gödel Machine (DGM)**, **Open-Dream-RSI**, **RSIAgent / JevRSI**, and **Two-Sided EvoSkill Memory**.
 
 ---
 
-## 2. Darwin Gödel Machine (DGM): Anti-Collapse Lineage Tree & Space-Saving Snapshots
+## 1. Objective Alignment & Transfer Conversion Gate (`align-objective` & `probe-transfer`)
 
-1. **Strict 4-State Lineage Machine (`HEAD` / `FORMER_HEAD` / `PARETO_FRONT` / `STEPPING_STONE`)**:
-   - **`HEAD` (`PASS`)**: Strictly beats prior `HEAD` (better quality, or equal quality + faster speed) with `0` per-case regressions; prior `HEAD` is cleanly demoted to `FORMER_HEAD` and `head_generation` increments.
-   - **`PARETO_FRONT` (`PARETO_PASS`)**: Faster trade-off within `quality_floor`/`noise_leeway` and `0` per-case regressions.
-   - **`STEPPING_STONE`**: Compliant structural refactor within `noise_leeway` of `HEAD`; archived without resetting failure streaks or stealing crowns. Sub-leeway candidates are **always** downgraded to `REJECT` even if passed `--status PASS`.
-   - **Immutable Hardlinked Snapshots**: Unchanged files in `<work_root>/archive/<node>/code` hardlink to the parent archive snapshot (saving ~99% disk) while `.venv`, `node_modules`, `target`, `build`, model weights, and `.dual_swarm_ignore` are excluded automatically.
-2. **Anti-Monopoly Parent Sampling (`select-parent` + `checkout-parent`)**:
-   - Samples branching parents via $P(\text{node}_i) \propto \sigma(10 \cdot \tilde{q}_i) / (1 + c_i)$ and surfaces `top_active_evoskill_lessons`.
+The deadliest failure mode in automated optimization is **rigorously optimizing an irrelevant local metric** (e.g., spending seconds of wall-clock latency to squeeze `+0.13` points of saturated quality while losing `-10` points on relative speed ranking).
 
----
-
-## 3. Open-Dream-RSI: Zero-Leakage Dream Replay & Direction-Aware Per-Case Gate
-
-- Search parameters only on prime-seeded synthetic distributions (`73001..73020`).
-- `gate-replay` / `--per-case-json` blocks any single-case drop (`tol = 1e-6`) and extracts `fragile_cases_for_drs` with full `--direction maximize|minimize` awareness (picking highest-loss/latency cases when minimizing).
+1. **Preflight Sensitivity Decomposition (`align-objective`)**:
+   - Decompose the true external objective into components $(w_k, \text{headroom}_k, \text{role}_k, \text{observable}_k)$ and compute $\text{MaxPts}_k = |w_k| \cdot \text{headroom}_k$ and $\text{Share}_k = \text{MaxPts}_k / \sum_j \text{MaxPts}_j$.
+   - **`LOW_LEVERAGE_TRAP` ($\text{Share}_k < 5\%$)**: Automatically forbids trading away dominant axes (such as latency) for negligible gains on saturated axes.
+   - **`UNOBSERVABLE_DOMINANT_AXIS` ($\text{Share}_k \ge 25\%$ and `online_only` / `relative_rank`)**: Requires reserving early external submissions for A/B probes (e.g., zero-LLM ultra-fast probe vs full probe) to measure the true external environment.
+2. **Transfer Conversion Circuit Breaker (`probe-transfer`)**:
+   - Tracks $\eta = \Delta S_{\text{external}} / \Delta S_{\text{local}}$. Whenever $\Delta S_{\text{local}} > 0$ produces $\Delta S_{\text{external}} \le 0$, sets `recommended_phase = "REALIGN_OBJECTIVE"` to halt blind local hill-climbing.
 
 ---
 
-## 4. RSIAgent & JevRSI: `flock` Concurrency, `INFRA_SKIP` & Speedup-Aware Circuit Breaker
+## 2. Deterministic vs Stochastic Paired Gate (`--eval-mode deterministic|stochastic|auto`)
 
-- All state mutations (`ledger-record`, `distill-lesson`, `fuse`, `checkout-parent`, `reconfigure-lanes`) acquire an exclusive `fcntl.flock` lock and write via atomic `os.replace`.
-- `INFRA_SKIP` (`evaluated=False`) logs transient container/gateway timeouts without incrementing `axis_failure_streaks`.
-- Marginal utility combines normalized quality gain and relative latency speedup ($\Delta \tilde{q} + 0.5\,\Delta \tilde{s}$), so pure speed optimization sprints at ceiling quality reset `stagnant_rounds` and never falsely trip `CIRCUIT_BREAK_STOP`.
+1. **Deterministic Mode (`tol = 1e-6`)**:
+   - Used for exact numerical solvers and deterministic compilers: every single case must satisfy $\text{gain}_i \ge -10^{-6}$.
+2. **Stochastic Mode (Paired Block-Bootstrap + Exact Binomial Sign Test)**:
+   - Used for stochastic games, RL/RTS bots, and multi-seed agent benchmarks where single-seed `{0, 0.5, 1}` outcomes contain lucky draws.
+   - Accepts multi-seed arrays `{"hail_iron": [1.0, 1.0, 0.0]}` or seed-keyed pairs `{"H1@s1": 0.5, "H1@s2": 0.0}` (grouped by base family `H1` for block bootstrap, $B=2000$), while **still enforcing strict `1e-6` bit/score parity on unchanged deterministic `--anchor-cases`**.
+   - Promotes when `anchor_failures == 0`, no family suffers $\ge 3/3$ systematic collapse, `mean_paired_gain > min_detectable_effect`, and bootstrap `ci_low >= -noise_leeway`.
+3. **First-Class Governance Adjudication (`ADJUDICATED_PASS`)**:
+   - Records human/committee overrides transparently with `--adjudicator` and `--adjudication-evidence`, keeping prior automated `STEPPING_STONE`/`REJECT` entries immutable while re-anchoring `HEAD` per-case baselines.
 
 ---
 
-## 5. EvoSkill: Cross-Generation Staleness Decay ($0.85^{\Delta \text{gen}}$)
+## 3. Two-Sided EvoSkill Memory: Strict Positive Invariants + Falsified Dead Ends
 
-- `distill-lesson` enforces `holdout_gain >= 0`, caps memory at `<= 15` cards, and decays un-reverified lessons from older `HEAD` generations by $0.85^{\text{current\_gen} - \text{verified\_at\_gen}}$ so obsolete pre-refactor heuristics naturally yield rank to fresh invariants.
+1. **Positive Invariants (`--kind positive`, strictly `holdout_gain > 0`)**:
+   - Rejects zero-gain observations (`holdout_gain <= 0`), caps at 15 rules, and applies cross-generation staleness decay ($0.85^{\Delta \text{gen}}$).
+2. **Falsified Mechanisms (`--kind falsified`, persistent across sessions)**:
+   - Stores disproven mechanisms with contrastive failure proofs in Section B of `.agents/dual-swarm-lessons.md` and surfaces them in `select-parent` (`falsified_mechanisms_do_not_retry`) so future sessions never repeat proven dead ends.
+
+---
+
+## 4. Prediction Calibration Ledger (`predict-external` & `reconcile-external`)
+
+- Blocks point estimates (`--point`) whenever unobservable external factors exist or fewer than 2 external anchors have been reconciled.
+- Enforces realistic interval widths (`--min-unobservable-width`), computes empirical interval coverage and signed bias on `reconcile-external`, and raises `optimism_bias_alert` (widening future intervals by $1.5\times$) whenever an actual score falls below a predicted lower bound.
+
+---
+
+## 5. DGM Anti-Collapse Tree, Multi-Core 2D MAP-Elites & Progressive Complexity
+
+- **`Lite` Default Path (1 lane)**: Minimal 5-command loop (`init -> align-objective -> watchdog -> gate-replay/ledger-record -> distill-lesson`); `ledger-record` snapshots the single lane directly without `fuse`.
+- **`Full` Swarm Path ($\ge 2$ lanes / parameter spaces)**: Adds disjoint-glob parallel subagents, `fuse`, [evolve_map_elites.py](../scripts/evolve_map_elites.py), [swarm16_harness_template.py](../scripts/swarm16_harness_template.py) (`--mode promote --tier cascade`), DGM `STEPPING_STONE` branching (`select-parent` / `checkout-parent`), and speedup-aware marginal utility circuit breaking.

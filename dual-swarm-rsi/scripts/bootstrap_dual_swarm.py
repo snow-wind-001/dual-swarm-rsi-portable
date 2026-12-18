@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Universal Dual-Swarm & RSI v1.3 CLI: Watchdog, DGM Lineage, Per-Case Gate, Circuit Breaker & EvoSkill.
+"""Universal Dual-Swarm & RSI v1.4 CLI: Objective Alignment, Stochastic Gate, DGM, Falsified Memory & Calibration.
 
 Zero third-party dependencies (Python 3.10+ stdlib only).
 
-v1.3 Upgrades over v1.2:
-  1. Speedup-aware marginal utility & stagnation reset (pure latency sprints at ceiling
-     quality never falsely trip CIRCUIT_BREAK_STOP).
-  2. Strict PASS vs HEAD/PARETO_PASS/STEPPING_STONE/REJECT state machine (blocks sub-HEAD
-     candidates outside noise_leeway even if passed --status PASS; demotes old HEAD to
-     FORMER_HEAD; maintains full non-dominated `pareto_front` list).
-  3. Concurrency safety (`flock` + atomic `os.replace`) & heavy-dir/weight exclusions
-     (`.venv`, `node_modules`, `target`, `build`, `.dual_swarm_ignore`) + immutable hardlink
-     archive snapshots (prevents multi-GB disk explosion on industrial repos).
-  4. Directory/glob allowlists (`src/solver/**`, `src/core/*.hpp`) & `reconfigure-lanes`
-     subcommand for cross-round lane repartitioning and new helper file creation.
-  5. Cross-generation staleness decay (`0.85 ** gen_age`) on EvoSkill lessons & automatic
-     active-lesson injection in `select-parent`.
+v1.4 Upgrades (Distilled from B05 & RA-Arena Empirical Post-Mortems):
+  1. Objective Alignment & Transfer Gate (`align-objective`, `probe-transfer`):
+     Quantifies true scoring leverage per axis, flags `LOW_LEVERAGE_TRAP` (<5% share) and
+     `UNOBSERVABLE_DOMINANT_AXIS` (requiring early external A/B probes), warns when candidates
+     trade high-leverage speed/rank for negligible quality crumbs, and triggers
+     `REALIGN_OBJECTIVE` circuit-break when local gains fail to transfer externally.
+  2. Statistical Gate Mode (`--eval-mode deterministic|stochastic|auto`):
+     Supports multi-seed arrays (`{"case": [1, 1, 0]}`) and `@seed` keys (`"H1@s1": 0.5`),
+     running paired block-bootstrap confidence intervals + exact paired sign-test p-values
+     while still enforcing strict `1e-6` parity on `--anchor-cases`.
+  3. First-Class Falsified Mechanism Memory & Strict `holdout_gain > 0` Positive Gate:
+     `distill-lesson --kind positive` requires `holdout_gain > 0` (rejects 0-gain tautologies);
+     `distill-lesson --kind falsified` persists proven dead-end mechanisms across sessions.
+  4. First-Class Governance Adjudication (`--status ADJUDICATED_PASS`):
+     Requires `--adjudicator` and `--adjudication-evidence`, preserves audit distinction from
+     automated `PASS`, promotes `HEAD`, and archives + re-anchors baseline per-case vectors.
+  5. Prediction Calibration Ledger (`predict-external`, `reconcile-external`):
+     Blocks bare point predictions when unobservable external factors exist or <2 calibrated
+     anchors exist, tracks empirical interval coverage & optimism bias alerts.
+  6. Lite Single-Lane Default Path (`--profile auto|lite|full`):
+     1-lane tasks auto-select `lite` mode (`ledger-record` snapshots the single lane directly
+     without redundant `fuse`, keeping ceremony minimal until multi-lane/MAP-Elites is needed).
 """
 
 from __future__ import annotations
@@ -66,7 +75,6 @@ def utc_now() -> str:
 
 @contextmanager
 def workspace_lock(work_root: Path) -> Iterator[None]:
-    """Exclusive cross-process lock protecting ledger, crowns, DGM archive & manifest."""
     work_root.mkdir(parents=True, exist_ok=True)
     lock_file = work_root / ".dual_swarm.lock"
     fh = lock_file.open("a+", encoding="utf-8")
@@ -190,7 +198,6 @@ def copy_clean_tree(
     include_weights: bool = False,
     hardlink_immutable: bool = False,
 ) -> None:
-    """Copy clean tree. Use hardlink_immutable=True ONLY between read-only archive snapshots."""
     src = src.resolve()
     if dst.exists():
         shutil.rmtree(dst)
@@ -209,7 +216,7 @@ def copy_clean_tree(
 
 
 # ---------------------------------------------------------------------------
-# Disjoint Allowlist Pattern Engine (Exact File + Directory Prefix + Glob)
+# Disjoint Allowlist Pattern Engine
 # ---------------------------------------------------------------------------
 
 
@@ -249,17 +256,14 @@ def validate_disjoint_lanes(
     lanes_spec: dict[str, list[str]],
     existing_rel_files: list[str],
 ) -> list[str]:
-    """Verify two lanes cannot claim overlapping files or nested directory prefixes."""
     overlaps: list[str] = []
     lane_names = list(lanes_spec.keys())
 
-    # 1. Check concrete existing files in base_dir
     for rf in existing_rel_files:
         owners = [ln for ln in lane_names if is_path_allowed(rf, lanes_spec[ln])]
         if len(owners) > 1:
             overlaps.append(f"existing file '{rf}' matched by multiple lanes: {owners}")
 
-    # 2. Check pattern-vs-pattern structural overlap (even for future new files!)
     for i in range(len(lane_names)):
         for j in range(i + 1, len(lane_names)):
             l1, l2 = lane_names[i], lane_names[j]
@@ -310,58 +314,249 @@ def sha256_json_line(payload: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Objective & Pareto Math Helpers
+# Deterministic & Stochastic Per-Case Statistical Gate (v1.4 Upgrade #2)
 # ---------------------------------------------------------------------------
 
 
-def load_per_case_map(path_str: str | None) -> dict[str, float] | None:
+def load_per_case_raw(path_str: str | None) -> dict[str, list[float]] | None:
+    """Load per-case map normalizing scalars, replicate lists, and `case@seed` keys."""
     if not path_str:
         return None
     raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
     if isinstance(raw, dict) and "per_case" in raw and isinstance(raw["per_case"], dict):
         raw = raw["per_case"]
     if not isinstance(raw, dict):
-        raise ValueError(f"Per-case file must be a JSON object mapping case_id -> float: {path_str}")
-    return {str(k): float(v) for k, v in raw.items()}
+        raise ValueError(f"Per-case file must be a JSON object: {path_str}")
+
+    # Preserve exact `case@seed` pairing when both files use `@seed`, while also supporting lists.
+    out: dict[str, list[float]] = {}
+    for k, v in raw.items():
+        ks = str(k)
+        if isinstance(v, (list, tuple)):
+            out[ks] = [float(x) for x in v]
+        else:
+            out[ks] = [float(v)]
+    return out
 
 
-def compare_per_case_vectors(
-    baseline: dict[str, float],
-    candidate: dict[str, float],
+def flatten_per_case_means(pc: dict[str, list[float]] | None) -> dict[str, float] | None:
+    if pc is None:
+        return None
+    return {k: (sum(vals) / len(vals) if vals else 0.0) for k, vals in pc.items()}
+
+
+def _exact_two_sided_sign_pvalue(n_pos: int, n_neg: int) -> float:
+    """Exact two-sided binomial sign-test p-value (p=0.5) for paired wins vs losses."""
+    n = n_pos + n_neg
+    if n == 0:
+        return 1.0
+    k = min(n_pos, n_neg)
+    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2.0 ** n)
+    return min(1.0, 2.0 * tail)
+
+
+def evaluate_per_case_gate(
+    baseline_raw: dict[str, list[float]],
+    candidate_raw: dict[str, list[float]],
     *,
     direction: str = "maximize",
+    eval_mode: str = "auto",
     tol: float = 1e-6,
+    anchor_cases: list[str] | None = None,
+    ci_level: float = 0.90,
+    bootstrap_samples: int = 2000,
+    min_detectable_effect: float = 0.0,
+    noise_leeway: float = 0.0,
+    strict_ci: bool = False,
+    seed: int = 202614,
 ) -> dict[str, Any]:
-    missing = sorted(set(baseline.keys()) - set(candidate.keys()))
-    regressed: list[dict[str, Any]] = []
-    improved: list[dict[str, Any]] = []
-    deltas: list[tuple[str, float, float]] = []
+    """Deterministic (`1e-6` per-case) OR Stochastic (paired block-bootstrap + sign test) gate."""
+    anchors = set(anchor_cases or [])
+    missing = sorted(set(baseline_raw.keys()) - set(candidate_raw.keys()))
+    shared_keys = sorted(set(baseline_raw.keys()) & set(candidate_raw.keys()))
 
-    for cid in sorted(set(baseline.keys()) & set(candidate.keys())):
-        b_val = baseline[cid]
-        c_val = candidate[cid]
-        signed_gain = (c_val - b_val) if direction == "maximize" else (b_val - c_val)
-        # Worst absolute score first on tie: low c_val for maximize, high c_val for minimize
-        worst_tie_key = c_val if direction == "maximize" else -c_val
-        deltas.append((cid, signed_gain, worst_tie_key))
-        if signed_gain < -abs(tol):
-            regressed.append({"case_id": cid, "baseline": b_val, "candidate": c_val, "gain": round(signed_gain, 8)})
-        elif signed_gain > abs(tol):
-            improved.append({"case_id": cid, "baseline": b_val, "candidate": c_val, "gain": round(signed_gain, 8)})
+    has_replicates = any(len(baseline_raw[k]) > 1 or len(candidate_raw[k]) > 1 for k in shared_keys)
+    has_seed_suffix = any("@" in k for k in shared_keys)
+    all_vals = [x for k in shared_keys for x in (baseline_raw[k] + candidate_raw[k])]
+    looks_discrete_ternary = bool(all_vals) and all(
+        any(abs(x - t) <= 1e-6 for t in (0.0, 0.5, 1.0)) for x in all_vals
+    )
 
-    sorted_by_gain = sorted(deltas, key=lambda x: (x[1], x[2]))
-    fragile = [cid for cid, _, _ in sorted_by_gain[: max(1, min(5, len(sorted_by_gain)))]]
+    resolved_mode = eval_mode
+    warnings: list[str] = []
+    if eval_mode == "auto":
+        if has_replicates or has_seed_suffix:
+            resolved_mode = "stochastic"
+        else:
+            resolved_mode = "deterministic"
+            if looks_discrete_ternary and len(shared_keys) <= 12:
+                warnings.append(
+                    "UNDERPOWERED_SINGLE_SEED_WARNING: discrete {0, 0.5, 1} outcomes on <=12 single-seed cases "
+                    "are vulnerable to lucky draws! Provide multi-seed lists or `case@seed` pairs and use --eval-mode stochastic."
+                )
 
+    # Always check declared deterministic anchor cases strictly at `tol`
+    anchor_failures: list[dict[str, Any]] = []
+    for ak in sorted(anchors):
+        matched_ak = [k for k in shared_keys if k == ak or k.split("@", 1)[0] == ak]
+        if not matched_ak:
+            anchor_failures.append({"case_id": ak, "error": "missing_anchor_case"})
+            continue
+        for k in matched_ak:
+            b_mean = sum(baseline_raw[k]) / len(baseline_raw[k])
+            c_mean = sum(candidate_raw[k]) / len(candidate_raw[k])
+            gain = (c_mean - b_mean) if direction == "maximize" else (b_mean - c_mean)
+            if gain < -abs(tol):
+                anchor_failures.append({"case_id": k, "baseline": b_mean, "candidate": c_mean, "gain": round(gain, 8)})
+
+    # Group paired observations by base case family (`H1@s1`, `H1@s2` -> family `H1`)
+    family_deltas: dict[str, list[float]] = {}
+    regressed_cases: list[dict[str, Any]] = []
+    improved_cases: list[dict[str, Any]] = []
+    case_ranking: list[tuple[str, float, float]] = []
+    n_pos_pairs = 0
+    n_neg_pairs = 0
+
+    for k in shared_keys:
+        b_list = baseline_raw[k]
+        c_list = candidate_raw[k]
+        if len(b_list) == len(c_list):
+            pair_gains = [
+                ((c - b) if direction == "maximize" else (b - c))
+                for b, c in zip(b_list, c_list)
+            ]
+        else:
+            b_m = sum(b_list) / len(b_list)
+            c_m = sum(c_list) / len(c_list)
+            pair_gains = [(c_m - b_m) if direction == "maximize" else (b_m - c_m)]
+
+        for g in pair_gains:
+            if g > abs(tol):
+                n_pos_pairs += 1
+            elif g < -abs(tol):
+                n_neg_pairs += 1
+
+        fam = k.split("@", 1)[0]
+        family_deltas.setdefault(fam, []).extend(pair_gains)
+
+        b_mean = sum(b_list) / len(b_list)
+        c_mean = sum(c_list) / len(c_list)
+        mean_gain = sum(pair_gains) / len(pair_gains)
+        worst_tie = c_mean if direction == "maximize" else -c_mean
+        case_ranking.append((k, mean_gain, worst_tie))
+
+        if mean_gain < -abs(tol):
+            regressed_cases.append({"case_id": k, "baseline": round(b_mean, 6), "candidate": round(c_mean, 6), "gain": round(mean_gain, 8)})
+        elif mean_gain > abs(tol):
+            improved_cases.append({"case_id": k, "baseline": round(b_mean, 6), "candidate": round(c_mean, 6), "gain": round(mean_gain, 8)})
+
+    sorted_fragile = sorted(case_ranking, key=lambda x: (x[1], x[2]))
+    fragile = [cid for cid, _, _ in sorted_fragile[: max(1, min(5, len(sorted_fragile)))]]
+
+    if resolved_mode == "deterministic":
+        passed = len(missing) == 0 and len(anchor_failures) == 0 and len(regressed_cases) == 0
+        return {
+            "eval_mode": "deterministic",
+            "passed": passed,
+            "shared_cases": len(shared_keys),
+            "missing_cases": missing,
+            "anchor_failures": anchor_failures,
+            "improved_count": len(improved_cases),
+            "regressed_count": len(regressed_cases),
+            "regressed_cases": regressed_cases,
+            "improved_cases": improved_cases[:10],
+            "fragile_cases_for_drs": fragile,
+            "warnings": warnings,
+        }
+
+    # Stochastic mode: Stratified Paired Bootstrap + exact two-sided sign test.
+    # - Multi-seed case families (K_f >= 2) are resampled WITH replacement within each family
+    #   stratum (preserving fixed benchmark suite weights while modeling seed variance).
+    # - Deterministic anchor cases contribute their exact verified delta.
+    # - Single-seed non-anchor stochastic cases pool into a shared stratum for paired bootstrap.
+    multi_seed_strata: list[list[float]] = []
+    single_seed_pool: list[float] = []
+    fixed_anchor_deltas: list[float] = []
+    for fam, glist in family_deltas.items():
+        if fam in anchors:
+            fixed_anchor_deltas.extend(glist)
+        elif len(glist) >= 2:
+            multi_seed_strata.append(glist)
+        else:
+            single_seed_pool.extend(glist)
+
+    all_pair_gains = [g for g_list in family_deltas.values() for g in g_list]
+    mean_gain = sum(all_pair_gains) / max(1, len(all_pair_gains))
+    variance = (
+        sum((g - mean_gain) ** 2 for g in all_pair_gains) / max(1, len(all_pair_gains) - 1)
+        if len(all_pair_gains) > 1
+        else 0.0
+    )
+    stderr = math.sqrt(variance / max(1, len(all_pair_gains)))
+
+    rng = random.Random(seed)
+    boot_means: list[float] = []
+    if all_pair_gains:
+        for _ in range(max(200, bootstrap_samples)):
+            sampled: list[float] = list(fixed_anchor_deltas)
+            for stratum in multi_seed_strata:
+                k_len = len(stratum)
+                sampled.extend(stratum[rng.randrange(k_len)] for _ in range(k_len))
+            if single_seed_pool:
+                m_len = len(single_seed_pool)
+                sampled.extend(single_seed_pool[rng.randrange(m_len)] for _ in range(m_len))
+            boot_means.append(sum(sampled) / max(1, len(sampled)))
+        boot_means.sort()
+        alpha = max(0.01, min(0.40, 1.0 - ci_level))
+        lo_idx = max(0, min(len(boot_means) - 1, int(math.floor(0.5 * alpha * len(boot_means)))))
+        hi_idx = max(0, min(len(boot_means) - 1, int(math.ceil((1.0 - 0.5 * alpha) * len(boot_means)) - 1)))
+        ci_low, ci_high = boot_means[lo_idx], boot_means[hi_idx]
+    else:
+        ci_low, ci_high = 0.0, 0.0
+
+    sign_p = _exact_two_sided_sign_pvalue(n_pos_pairs, n_neg_pairs)
+
+    # Check if any multi-seed family collapsed systematically (e.g. >=3 replicates and ALL lost)
+    collapsed_families = [
+        fam for fam, glist in family_deltas.items()
+        if len(glist) >= 3 and all(g < -abs(tol) for g in glist)
+    ]
+
+    ci_floor = 0.0 if strict_ci else -abs(noise_leeway)
+    passed = (
+        len(missing) == 0
+        and len(anchor_failures) == 0
+        and len(collapsed_families) == 0
+        and mean_gain > min_detectable_effect + 1e-12
+        and ci_low >= ci_floor - 1e-12
+    )
     return {
-        "passed": len(missing) == 0 and len(regressed) == 0,
-        "shared_cases": len(deltas),
+        "eval_mode": "stochastic",
+        "passed": passed,
+        "shared_cases": len(shared_keys),
+        "total_paired_samples": len(all_pair_gains),
         "missing_cases": missing,
-        "improved_count": len(improved),
-        "regressed_count": len(regressed),
-        "regressed_cases": regressed,
-        "improved_cases": improved[:10],
+        "anchor_failures": anchor_failures,
+        "collapsed_families": collapsed_families,
+        "mean_paired_gain": round(mean_gain, 6),
+        "stderr": round(stderr, 6),
+        "ci_level": ci_level,
+        "ci_low": round(ci_low, 6),
+        "ci_high": round(ci_high, 6),
+        "paired_wins": n_pos_pairs,
+        "paired_losses": n_neg_pairs,
+        "sign_test_pvalue": round(sign_p, 6),
+        "improved_count": len(improved_cases),
+        "regressed_count": len(regressed_cases),
+        "regressed_cases": regressed_cases,
         "fragile_cases_for_drs": fragile,
+        "warnings": warnings,
     }
+
+
+# ---------------------------------------------------------------------------
+# Objective & Pareto Math Helpers
+# ---------------------------------------------------------------------------
 
 
 def _is_better_quality(cand_q: float, ref_q: float, direction: str) -> bool:
@@ -380,14 +575,11 @@ def _within_dgm_leeway(cand_q: float, head_q: float, leeway: float, direction: s
 
 
 def _dominates(a: dict[str, Any], b: dict[str, Any], direction: str) -> bool:
-    """True iff point `a` Pareto-dominates `b` on (quality, speed_s)."""
     qa, qb = float(a["quality"]), float(b["quality"])
     sa, sb = float(a["speed_s"]), float(b["speed_s"])
     q_ge = (qa >= qb) if direction == "maximize" else (qa <= qb)
     q_gt = (qa > qb) if direction == "maximize" else (qa < qb)
-    s_le = sa <= sb
-    s_lt = sa < sb
-    return q_ge and s_le and (q_gt or s_lt)
+    return q_ge and sa <= sb and (q_gt or sa < sb)
 
 
 def update_pareto_front(
@@ -396,7 +588,6 @@ def update_pareto_front(
     direction: str,
     max_points: int = 32,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Insert candidate_pt if non-dominated; prune dominated points; cap size."""
     filtered = [p for p in front if p.get("candidate") != candidate_pt["candidate"]]
     if any(_dominates(p, candidate_pt, direction) for p in filtered):
         return front, False
@@ -408,12 +599,16 @@ def update_pareto_front(
     return survivors[:max_points], True
 
 
-def compute_active_lessons(work_root: Path, current_gen: int, decay_base: float = 0.85) -> list[dict[str, Any]]:
+def compute_active_lessons(
+    work_root: Path,
+    current_gen: int,
+    decay_base: float = 0.85,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     lessons_path = work_root / "evoskill_lessons.json"
     if not lessons_path.is_file():
-        return []
+        return [], []
     data = json.loads(lessons_path.read_text(encoding="utf-8"))
-    out = []
+    pos_out = []
     for item in data.get("lessons", []):
         v_gen = int(item.get("verified_at_gen", 0))
         age = max(0, current_gen - v_gen)
@@ -421,9 +616,10 @@ def compute_active_lessons(work_root: Path, current_gen: int, decay_base: float 
         enriched = dict(item)
         enriched["gen_age"] = age
         enriched["effective_gain"] = eff
-        out.append(enriched)
-    out.sort(key=lambda x: (x["effective_gain"], x["updated_utc"]), reverse=True)
-    return out
+        pos_out.append(enriched)
+    pos_out.sort(key=lambda x: (x["effective_gain"], x["updated_utc"]), reverse=True)
+    falsified = list(data.get("falsified_mechanisms", []))
+    return pos_out, falsified
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +652,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             print(f"  - {item}", file=sys.stderr)
         return 2
 
+    profile = args.profile
+    if profile == "auto":
+        profile = "lite" if len(lanes_spec) == 1 else "full"
+
     locked_assets: dict[str, dict[str, Any]] = {}
     for raw_lock in args.lock or []:
         lp = Path(raw_lock).resolve()
@@ -470,35 +670,35 @@ def cmd_init(args: argparse.Namespace) -> int:
         }
 
     base_cnt, base_sha = compute_path_sha256(base_dir, include_weights=inc_w)
-    base_per_case = load_per_case_map(args.baseline_per_case_json)
+    base_pc_raw = load_per_case_raw(args.baseline_per_case_json)
+    anchors = [a.strip() for a in (args.anchor_cases or "").split(",") if a.strip()]
 
     with workspace_lock(work_root):
         (work_root / "verdicts").mkdir(parents=True, exist_ok=True)
         lanes_dir = work_root / "lanes"
         archive_dir = work_root / "archive"
 
-        # Immutable root archive snapshot
         base_snap = archive_dir / args.base_tag / "code"
         copy_clean_tree(base_dir, base_snap, include_weights=inc_w, hardlink_immutable=False)
 
-        # Writable exploration & fused lanes (never hardlinked to archive!)
         lane_entries: dict[str, dict[str, Any]] = {}
         for lname, lfiles in lanes_spec.items():
             dst = lanes_dir / lname / "code"
             copy_clean_tree(base_snap, dst, include_weights=inc_w, hardlink_immutable=False)
-            lane_entries[lname] = {
-                "code_dir": str(dst),
-                "allowlist": lfiles,
-            }
+            lane_entries[lname] = {"code_dir": str(dst), "allowlist": lfiles}
 
         fused_dst = lanes_dir / "fused" / "code"
         copy_clean_tree(base_snap, fused_dst, include_weights=inc_w, hardlink_immutable=False)
 
         manifest = {
-            "schema_version": "dual-swarm-manifest-v1.3",
+            "schema_version": "dual-swarm-manifest-v1.4",
             "created_utc": utc_now(),
+            "profile": profile,
+            "eval_mode": args.eval_mode,
+            "anchor_cases": anchors,
             "direction": args.direction,
             "include_weights": inc_w,
+            "objective_aligned": False,
             "base_tag": args.base_tag,
             "base_source": str(base_dir),
             "base_file_count": base_cnt,
@@ -529,7 +729,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "quality": args.base_quality,
                 "speed_s": args.base_speed_s,
                 "axes": [],
-                "reason": "Initialized Dual-Swarm Ratchet v1.3 workspace",
+                "reason": f"Initialized Dual-Swarm Ratchet v1.4 workspace (profile={profile}, eval_mode={args.eval_mode})",
                 "prev_hash": "0" * 64,
             }
             genesis["entry_hash"] = sha256_json_line(genesis)
@@ -548,8 +748,10 @@ def cmd_init(args: argparse.Namespace) -> int:
                 else None
             )
             crowns = {
-                "schema_version": "dual-swarm-crowns-v1.3",
+                "schema_version": "dual-swarm-crowns-v1.4",
                 "updated_utc": utc_now(),
+                "profile": profile,
+                "eval_mode": args.eval_mode,
                 "direction": args.direction,
                 "quarantine_streak_threshold": 3,
                 "utility_decay": 0.90,
@@ -559,7 +761,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "infra_skip_count": 0,
                 "stagnant_rounds": 0,
                 "ema_marginal_utility": None,
-                "recommended_phase": "BRS_BROAD",
+                "objective_mismatch_alert": False,
+                "recommended_phase": "ALIGN_OBJECTIVE_FIRST",
                 "fragile_cases_for_drs": [],
                 "max_quality_crown": init_crown,
                 "max_speed_crown": init_crown,
@@ -573,12 +776,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         dgm_path = work_root / "dgm_archive.json"
         if not dgm_path.exists():
             dgm = {
-                "schema_version": "dgm-lineage-v1.3",
+                "schema_version": "dgm-lineage-v1.4",
                 "updated_utc": utc_now(),
                 "direction": args.direction,
                 "noise_leeway": args.noise_leeway,
                 "head_id": args.base_tag,
                 "head_generation": 0,
+                "baseline_reanchor_history": [],
                 "nodes": {
                     args.base_tag: {
                         "node_id": args.base_tag,
@@ -589,7 +793,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                         "speed_s": args.base_speed_s,
                         "children_count": 0,
                         "snapshot_dir": str(base_snap),
-                        "per_case": base_per_case,
+                        "per_case_raw": base_pc_raw,
+                        "per_case": flatten_per_case_means(base_pc_raw),
                         "created_utc": utc_now(),
                     }
                 },
@@ -598,13 +803,339 @@ def cmd_init(args: argparse.Namespace) -> int:
 
         lessons_path = work_root / "evoskill_lessons.json"
         if not lessons_path.exists():
-            atomic_write_json(lessons_path, {"max_lessons": 15, "staleness_decay": 0.85, "lessons": []})
+            atomic_write_json(
+                lessons_path,
+                {
+                    "schema_version": "evoskill-v1.4",
+                    "max_lessons": 15,
+                    "max_falsified": 20,
+                    "staleness_decay": 0.85,
+                    "lessons": [],
+                    "falsified_mechanisms": [],
+                },
+            )
+
+        pred_path = work_root / "prediction_ledger.json"
+        if not pred_path.exists():
+            atomic_write_json(
+                pred_path,
+                {
+                    "schema_version": "prediction-calibration-v1.4",
+                    "reconciled_count": 0,
+                    "coverage_rate": None,
+                    "mean_signed_error": None,
+                    "optimism_bias_alert": False,
+                    "predictions": [],
+                },
+            )
 
     print(
-        f"=== DUAL-SWARM v1.3 INIT [OK] manifest={manifest_path} "
-        f"lanes={list(lane_entries.keys())} base_files={base_cnt} locked={len(locked_assets)} ==="
+        f"=== DUAL-SWARM v1.4 INIT [OK] profile={profile} eval_mode={args.eval_mode} "
+        f"lanes={list(lane_entries.keys())} base_files={base_cnt} (Next: run 'align-objective') ==="
     )
     return 0
+
+
+# ---------------------------------------------------------------------------
+# v1.4 Upgrade #1: Objective Alignment & External Transfer Probe Gate
+# ---------------------------------------------------------------------------
+
+
+def _parse_component_spec(raw: str) -> dict[str, Any]:
+    """Parse 'name:weight=0.69,headroom=25,role=speed,observable=online_only'."""
+    if ":" not in raw:
+        raise ValueError(f"Invalid --component '{raw}': expected 'name:weight=...,headroom=...'")
+    name, kv_str = raw.split(":", 1)
+    comp: dict[str, Any] = {
+        "name": name.strip(),
+        "role": "quality",          # quality | speed | other
+        "observable": "local",      # local | online_only
+        "kind": "absolute",         # absolute | relative_rank
+    }
+    for tok in kv_str.split(","):
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k in ("weight", "headroom"):
+            comp[k] = float(v)
+        else:
+            comp[k] = v
+    if "weight" not in comp or "headroom" not in comp:
+        raise ValueError(f"Component '{name}' must specify both weight=<float> and headroom=<float>")
+    return comp
+
+
+def cmd_align_objective(args: argparse.Namespace) -> int:
+    """Register true scoring formula sensitivity & detect low-leverage optimization traps."""
+    work_root = Path(args.work_root).resolve()
+    manifest_path = work_root / "MANIFEST.json"
+    crowns_path = work_root / "pareto_crowns.json"
+    align_path = work_root / "objective_alignment.json"
+
+    comps: list[dict[str, Any]] = []
+    if args.spec_json:
+        loaded = json.loads(Path(args.spec_json).read_text(encoding="utf-8"))
+        comps.extend(loaded["components"] if isinstance(loaded, dict) else loaded)
+    for raw in args.component or []:
+        comps.append(_parse_component_spec(raw))
+    if not comps:
+        print("[ERROR] Provide at least one --component or --spec-json", file=sys.stderr)
+        return 2
+
+    total_extractable = 0.0
+    for c in comps:
+        max_pts = abs(float(c["weight"])) * max(0.0, float(c["headroom"]))
+        c["max_extractable_pts"] = round(max_pts, 6)
+        total_extractable += max_pts
+
+    low_leverage_traps: list[str] = []
+    unobservable_dominant: list[str] = []
+    speed_share = 0.0
+    quality_share = 0.0
+
+    for c in comps:
+        share = (c["max_extractable_pts"] / total_extractable) if total_extractable > 1e-12 else 0.0
+        c["leverage_share"] = round(share, 4)
+        role = str(c.get("role", "quality"))
+        if role == "speed":
+            speed_share += share
+        elif role == "quality":
+            quality_share += share
+
+        if share < 0.05:
+            c["classification"] = "LOW_LEVERAGE_TRAP"
+            low_leverage_traps.append(c["name"])
+        elif share >= 0.40:
+            c["classification"] = "DOMINANT_LEVER"
+        else:
+            c["classification"] = "SECONDARY_LEVER"
+
+        if (c.get("observable") == "online_only" or c.get("kind") == "relative_rank") and share >= 0.25:
+            unobservable_dominant.append(c["name"])
+
+    comps.sort(key=lambda x: x["max_extractable_pts"], reverse=True)
+    dominant = comps[0]["name"]
+
+    directives: list[str] = [f"Primary optimization lever: '{dominant}' ({comps[0]['leverage_share']*100:.1f}% of remaining points)."]
+    if low_leverage_traps:
+        directives.append(
+            f"LOW_LEVERAGE_TRAP on {low_leverage_traps} (<5% share): DO NOT add latency, complexity, or risk chasing these axes!"
+        )
+    if unobservable_dominant:
+        directives.append(
+            f"UNOBSERVABLE_DOMINANT_AXIS on {unobservable_dominant}: local benchmarks CANNOT predict external rank/gateway behavior. "
+            f"Reserve >=2 early external submissions as A/B probes and run `probe-transfer`!"
+        )
+
+    with workspace_lock(work_root):
+        prev_probes = []
+        if align_path.is_file():
+            prev_probes = json.loads(align_path.read_text(encoding="utf-8")).get("external_probes", [])
+        payload = {
+            "schema_version": "objective-alignment-v1.4",
+            "updated_utc": utc_now(),
+            "formula_summary": args.formula,
+            "total_extractable_pts": round(total_extractable, 4),
+            "quality_leverage_share": round(quality_share, 4),
+            "speed_leverage_share": round(speed_share, 4),
+            "dominant_lever": dominant,
+            "low_leverage_traps": low_leverage_traps,
+            "unobservable_dominant_axes": unobservable_dominant,
+            "requires_external_ab_probe": len(unobservable_dominant) > 0,
+            "directives": directives,
+            "components": comps,
+            "external_probes": prev_probes,
+        }
+        atomic_write_json(align_path, payload)
+
+        if manifest_path.is_file():
+            m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            m["objective_aligned"] = True
+            atomic_write_json(manifest_path, m)
+        if crowns_path.is_file():
+            c = json.loads(crowns_path.read_text(encoding="utf-8"))
+            if c.get("recommended_phase") == "ALIGN_OBJECTIVE_FIRST":
+                c["recommended_phase"] = "BRS_BROAD"
+            atomic_write_json(crowns_path, c)
+
+    print(
+        f"=== ALIGN-OBJECTIVE v1.4 [OK] dominant={dominant} ({comps[0]['leverage_share']*100:.1f}%) "
+        f"traps={low_leverage_traps} external_probe_required={len(unobservable_dominant) > 0} ==="
+    )
+    for d in directives:
+        print(f"  * {d}")
+    return 0
+
+
+def cmd_probe_transfer(args: argparse.Namespace) -> int:
+    """Record local-delta -> external-delta conversion and halt on objective mismatch."""
+    work_root = Path(args.work_root).resolve()
+    align_path = work_root / "objective_alignment.json"
+    crowns_path = work_root / "pareto_crowns.json"
+
+    with workspace_lock(work_root):
+        data = (
+            json.loads(align_path.read_text(encoding="utf-8"))
+            if align_path.is_file()
+            else {"schema_version": "objective-alignment-v1.4", "external_probes": []}
+        )
+        probes: list[dict[str, Any]] = data.get("external_probes", [])
+        ratio = (
+            round(args.external_delta / args.local_delta, 4)
+            if abs(args.local_delta) > 1e-9
+            else None
+        )
+        mismatch = args.local_delta > 0 and args.external_delta <= 0.0
+        rec = {
+            "timestamp_utc": utc_now(),
+            "candidate": args.candidate,
+            "reference": args.reference,
+            "local_delta": args.local_delta,
+            "external_delta": args.external_delta,
+            "external_score": args.external_score,
+            "transfer_ratio": ratio,
+            "mismatch_detected": mismatch,
+            "notes": args.notes,
+        }
+        probes.append(rec)
+        data["external_probes"] = probes
+        data["latest_transfer_ratio"] = ratio
+        data["objective_mismatch_alert"] = mismatch
+        atomic_write_json(align_path, data)
+
+        if crowns_path.is_file():
+            c = json.loads(crowns_path.read_text(encoding="utf-8"))
+            c["objective_mismatch_alert"] = mismatch
+            if mismatch:
+                c["recommended_phase"] = "REALIGN_OBJECTIVE"
+            atomic_write_json(crowns_path, c)
+
+    status = "MISMATCH_ALERT" if mismatch else "OK"
+    print(
+        f"=== PROBE-TRANSFER [{status}] candidate={args.candidate} local_delta={args.local_delta} "
+        f"external_delta={args.external_delta} transfer_ratio={ratio} ==="
+    )
+    return 1 if (mismatch and args.fail_on_mismatch) else 0
+
+
+# ---------------------------------------------------------------------------
+# v1.4 Upgrade #5: Prediction Calibration Ledger (Anti-Hype Guardrail)
+# ---------------------------------------------------------------------------
+
+
+def cmd_predict_external(args: argparse.Namespace) -> int:
+    work_root = Path(args.work_root).resolve()
+    pred_path = work_root / "prediction_ledger.json"
+    align_path = work_root / "objective_alignment.json"
+
+    if args.high < args.low:
+        print(f"[ERROR] --high ({args.high}) must be >= --low ({args.low})", file=sys.stderr)
+        return 2
+
+    with workspace_lock(work_root):
+        pdata = (
+            json.loads(pred_path.read_text(encoding="utf-8"))
+            if pred_path.is_file()
+            else {"reconciled_count": 0, "optimism_bias_alert": False, "predictions": []}
+        )
+        unobs = [u.strip() for u in (args.unobservable_factors or "").split(",") if u.strip()]
+        if align_path.is_file():
+            adata = json.loads(align_path.read_text(encoding="utf-8"))
+            for ax in adata.get("unobservable_dominant_axes", []):
+                if ax not in unobs:
+                    unobs.append(ax)
+
+        reconciled_n = int(pdata.get("reconciled_count", 0))
+        has_unobs = len(unobs) > 0
+        if args.point is not None and (has_unobs or reconciled_n < 2):
+            print(
+                f"[REJECT] Point estimate ({args.point}) FORBIDDEN when unobservable external factors "
+                f"exist ({unobs}) or <2 reconciled historical anchors exist (have {reconciled_n}). "
+                f"Report an honest [low, high] interval only!",
+                file=sys.stderr,
+            )
+            return 2
+
+        width = args.high - args.low
+        min_width = float(args.min_unobservable_width) if has_unobs else 0.0
+        if pdata.get("optimism_bias_alert"):
+            min_width *= 1.5
+        if has_unobs and width < min_width - 1e-9:
+            print(
+                f"[REJECT] Interval [{args.low}, {args.high}] (width={width:.2f}) is overconfidently narrow "
+                f"given unobservable factors {unobs}; minimum required width is {min_width:.2f}.",
+                file=sys.stderr,
+            )
+            return 2
+
+        rec = {
+            "candidate": args.candidate,
+            "predicted_utc": utc_now(),
+            "low": args.low,
+            "high": args.high,
+            "point": args.point,
+            "basis": args.basis,
+            "unobservable_factors": unobs,
+            "actual": None,
+            "in_interval": None,
+            "signed_error": None,
+        }
+        preds = [p for p in pdata.get("predictions", []) if p.get("candidate") != args.candidate]
+        preds.append(rec)
+        pdata["predictions"] = preds
+        atomic_write_json(pred_path, pdata)
+
+    print(
+        f"=== PREDICT-EXTERNAL [OK] candidate={args.candidate} interval=[{args.low}, {args.high}] "
+        f"unobservable={unobs} ==="
+    )
+    return 0
+
+
+def cmd_reconcile_external(args: argparse.Namespace) -> int:
+    work_root = Path(args.work_root).resolve()
+    pred_path = work_root / "prediction_ledger.json"
+    with workspace_lock(work_root):
+        if not pred_path.is_file():
+            print(f"[ERROR] {pred_path} not found", file=sys.stderr)
+            return 2
+        pdata = json.loads(pred_path.read_text(encoding="utf-8"))
+        matched = None
+        for p in pdata.get("predictions", []):
+            if p.get("candidate") == args.candidate:
+                matched = p
+                break
+        if matched is None:
+            print(f"[ERROR] No recorded prediction for candidate '{args.candidate}'", file=sys.stderr)
+            return 2
+
+        mid = matched["point"] if matched.get("point") is not None else 0.5 * (matched["low"] + matched["high"])
+        matched["actual"] = args.actual
+        matched["reconciled_utc"] = utc_now()
+        matched["in_interval"] = bool(matched["low"] <= args.actual <= matched["high"])
+        matched["signed_error"] = round(args.actual - mid, 4)
+        matched["notes"] = args.notes
+
+        done = [p for p in pdata["predictions"] if p.get("actual") is not None]
+        pdata["reconciled_count"] = len(done)
+        pdata["coverage_rate"] = round(sum(1 for p in done if p["in_interval"]) / len(done), 4)
+        pdata["mean_signed_error"] = round(sum(p["signed_error"] for p in done) / len(done), 4)
+        pdata["optimism_bias_alert"] = bool(args.actual < matched["low"])
+        atomic_write_json(pred_path, pdata)
+
+    tag = "IN_BAND" if matched["in_interval"] else ("OPTIMISM_MISS" if args.actual < matched["low"] else "MISS_HIGH")
+    print(
+        f"=== RECONCILE-EXTERNAL [{tag}] candidate={args.candidate} actual={args.actual} "
+        f"band=[{matched['low']}, {matched['high']}] err={matched['signed_error']} "
+        f"coverage={pdata['coverage_rate']} ==="
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Watchdog, Fuse, Reconfigure & Gate-Replay
+# ---------------------------------------------------------------------------
 
 
 def run_watchdog_check(manifest_path: Path, allow_promoted: bool = False) -> tuple[bool, dict[str, Any]]:
@@ -755,14 +1286,13 @@ def cmd_fuse(args: argparse.Namespace) -> int:
                 fused_files.append(f"{lname}:DELETED:{rel}")
 
     print(
-        f"=== FUSE v1.3 [OK] parent={manifest.get('active_parent_node')} out={out_dir} "
+        f"=== FUSE v1.4 [OK] parent={manifest.get('active_parent_node')} out={out_dir} "
         f"lanes={selected} changed_files={len(fused_files)} ({fused_files}) ==="
     )
     return 0
 
 
 def cmd_reconfigure_lanes(args: argparse.Namespace) -> int:
-    """Repartition lane allowlists between rounds without losing DGM/ledger history."""
     manifest_path = Path(args.manifest).resolve()
     work_root = manifest_path.parent
     with workspace_lock(work_root):
@@ -801,6 +1331,7 @@ def cmd_reconfigure_lanes(args: argparse.Namespace) -> int:
 
         copy_clean_tree(parent_dir, Path(manifest["fused_code_dir"]), include_weights=inc_w, hardlink_immutable=False)
         manifest["lanes"] = new_entries
+        manifest["profile"] = "lite" if len(lanes_spec) == 1 else "full"
         manifest["active_parent_file_digests"] = parent_digests
         atomic_write_json(manifest_path, manifest)
 
@@ -809,18 +1340,37 @@ def cmd_reconfigure_lanes(args: argparse.Namespace) -> int:
 
 
 def cmd_gate_replay(args: argparse.Namespace) -> int:
-    base_map = load_per_case_map(args.baseline_per_case_json)
-    cand_map = load_per_case_map(args.per_case_json)
-    assert base_map is not None and cand_map is not None
-    verdict = compare_per_case_vectors(base_map, cand_map, direction=args.direction, tol=args.case_tol)
+    base_raw = load_per_case_raw(args.baseline_per_case_json)
+    cand_raw = load_per_case_raw(args.per_case_json)
+    assert base_raw is not None and cand_raw is not None
+    anchors = [a.strip() for a in (args.anchor_cases or "").split(",") if a.strip()]
+    verdict = evaluate_per_case_gate(
+        base_raw,
+        cand_raw,
+        direction=args.direction,
+        eval_mode=args.eval_mode,
+        tol=args.case_tol,
+        anchor_cases=anchors,
+        ci_level=args.ci_level,
+        bootstrap_samples=args.bootstrap_samples,
+        min_detectable_effect=args.min_detectable_effect,
+        noise_leeway=args.noise_leeway,
+        strict_ci=args.strict_ci,
+    )
     if args.out:
         atomic_write_json(Path(args.out), verdict)
     tag = "PASS" if verdict["passed"] else "FAIL"
-    print(
-        f"=== GATE-REPLAY [{tag}] shared={verdict['shared_cases']} "
-        f"improved={verdict['improved_count']} regressed={verdict['regressed_count']} "
-        f"fragile_drs={verdict['fragile_cases_for_drs']} ==="
+    extra = (
+        f"mean_gain={verdict['mean_paired_gain']} CI=[{verdict['ci_low']}, {verdict['ci_high']}] p={verdict['sign_test_pvalue']}"
+        if verdict["eval_mode"] == "stochastic"
+        else f"improved={verdict['improved_count']} regressed={verdict['regressed_count']}"
     )
+    print(
+        f"=== GATE-REPLAY v1.4 [{tag}] mode={verdict['eval_mode']} shared={verdict['shared_cases']} "
+        f"{extra} fragile_drs={verdict['fragile_cases_for_drs']} ==="
+    )
+    for w in verdict.get("warnings", []):
+        print(f"  [WARN] {w}", file=sys.stderr)
     return 0 if verdict["passed"] else 1
 
 
@@ -845,6 +1395,15 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
     crowns_path = work_root / "pareto_crowns.json"
     dgm_path = work_root / "dgm_archive.json"
     manifest_path = work_root / "MANIFEST.json"
+    align_path = work_root / "objective_alignment.json"
+
+    if args.status == "ADJUDICATED_PASS":
+        if not args.adjudicator.strip() or not args.adjudication_evidence.strip():
+            print(
+                "[ERROR] --status ADJUDICATED_PASS requires both --adjudicator and --adjudication-evidence!",
+                file=sys.stderr,
+            )
+            return 2
 
     with workspace_lock(work_root):
         for req in (ledger_path, crowns_path, dgm_path, manifest_path):
@@ -862,7 +1421,21 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         inc_w = bool(manifest.get("include_weights", False))
         crowns = json.loads(crowns_path.read_text(encoding="utf-8"))
         dgm = json.loads(dgm_path.read_text(encoding="utf-8"))
+        align_data = json.loads(align_path.read_text(encoding="utf-8")) if align_path.is_file() else None
+
+        if args.require_alignment and not manifest.get("objective_aligned"):
+            print("[ERROR] Objective alignment required before ledger-record! Run 'align-objective' first.", file=sys.stderr)
+            return 2
+        if not manifest.get("objective_aligned"):
+            print("  [WARN] objective_alignment.json missing; run 'align-objective' to avoid optimizing low-leverage traps!", file=sys.stderr)
+
         direction = crowns.get("direction", "maximize")
+        eval_mode = args.eval_mode if args.eval_mode != "auto" else manifest.get("eval_mode", "auto")
+        anchors = (
+            [a.strip() for a in args.anchor_cases.split(",") if a.strip()]
+            if args.anchor_cases
+            else manifest.get("anchor_cases", [])
+        )
         parent_id = args.parent_node or manifest.get("active_parent_node", dgm["head_id"])
         old_head_id = dgm["head_id"]
         head_node = dgm["nodes"][old_head_id]
@@ -870,48 +1443,81 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         head_s = head_node.get("speed_s")
         leeway = float(dgm.get("noise_leeway", 0.005))
 
+        # Check Objective Alignment trade-off warning (e.g., B05 sacrificing dominant speed for trapped quality!)
+        alignment_warnings: list[str] = []
+        if align_data and head_q is not None and head_s is not None:
+            q_share = float(align_data.get("quality_leverage_share", 0.5))
+            s_share = float(align_data.get("speed_leverage_share", 0.5))
+            q_gain = _signed_quality_gain(args.quality, float(head_q), direction)
+            s_slowdown = args.speed_s - float(head_s)
+            if q_share < 0.05 and s_share >= 0.40 and q_gain > 0 and s_slowdown > 0.02 * max(float(head_s), 0.1):
+                alignment_warnings.append(
+                    f"LOW_LEVERAGE_TRADE_WARNING: quality share is only {q_share*100:.1f}% vs speed {s_share*100:.1f}%, "
+                    f"yet candidate slowed down by +{s_slowdown:.4f}s!"
+                )
+                for w in alignment_warnings:
+                    print(f"  [WARN] {w}", file=sys.stderr)
+
         axes = [a.strip() for a in (args.axes or "").split(",") if a.strip()]
         requested_status = args.status
         effective_status = requested_status
-        reason_notes = [args.reason]
+        reason_notes = [args.reason] + alignment_warnings
         per_case_verdict: dict[str, Any] | None = None
-        cand_per_case = load_per_case_map(args.per_case_json)
-        ref_per_case = load_per_case_map(args.baseline_per_case_json) or head_node.get("per_case")
+        cand_pc_raw = load_per_case_raw(args.per_case_json)
+        ref_pc_raw = (
+            load_per_case_raw(args.baseline_per_case_json)
+            or head_node.get("per_case_raw")
+            or ({k: [float(v)] for k, v in head_node["per_case"].items()} if head_node.get("per_case") else None)
+        )
 
         beats_head = False
-        is_pareto_gain = False
 
-        # 1. RSIAgent INFRA_SKIP (`evaluated=False`): audit-only, zero streak penalty!
         if requested_status == "INFRA_SKIP":
             crowns["infra_skip_count"] = int(crowns.get("infra_skip_count", 0)) + 1
+        elif requested_status == "ADJUDICATED_PASS":
+            # First-class governance adjudication (v1.4 Upgrade #4)
+            if parent_id in dgm["nodes"]:
+                dgm["nodes"][parent_id]["children_count"] = int(dgm["nodes"][parent_id].get("children_count", 0)) + 1
+            if cand_pc_raw is not None and ref_pc_raw is not None:
+                per_case_verdict = evaluate_per_case_gate(
+                    ref_pc_raw, cand_pc_raw, direction=direction, eval_mode=eval_mode,
+                    tol=args.case_tol, anchor_cases=anchors, noise_leeway=leeway,
+                )
+                crowns["fragile_cases_for_drs"] = per_case_verdict["fragile_cases_for_drs"]
+            beats_head = True
+            reason_notes.append(f"ADJUDICATED by {args.adjudicator}: {args.adjudication_evidence}")
         else:
             if parent_id in dgm["nodes"]:
                 dgm["nodes"][parent_id]["children_count"] = int(dgm["nodes"][parent_id].get("children_count", 0)) + 1
 
-            # 2. Open-Dream-RSI Per-Case Non-Regression Vector Gate
             per_case_ok = True
-            if cand_per_case is not None and ref_per_case is not None:
-                per_case_verdict = compare_per_case_vectors(
-                    ref_per_case, cand_per_case, direction=direction, tol=args.case_tol
+            if cand_pc_raw is not None and ref_pc_raw is not None:
+                per_case_verdict = evaluate_per_case_gate(
+                    ref_pc_raw, cand_pc_raw, direction=direction, eval_mode=eval_mode,
+                    tol=args.case_tol, anchor_cases=anchors, noise_leeway=leeway,
                 )
+                for w in per_case_verdict.get("warnings", []):
+                    print(f"  [WARN] {w}", file=sys.stderr)
                 crowns["fragile_cases_for_drs"] = per_case_verdict["fragile_cases_for_drs"]
                 per_case_ok = per_case_verdict["passed"]
                 if not per_case_ok and effective_status == "PASS":
                     reg_ids = [r["case_id"] for r in per_case_verdict["regressed_cases"][:5]]
                     if (
                         args.allow_stepping_stone
+                        and not per_case_verdict.get("anchor_failures")
                         and head_q is not None
                         and _within_dgm_leeway(args.quality, float(head_q), leeway, direction)
                     ):
                         effective_status = "STEPPING_STONE"
                         reason_notes.append(
-                            f"Downgraded PASS->STEPPING_STONE due to per-case regression on {reg_ids} within leeway"
+                            f"Downgraded PASS->STEPPING_STONE ({per_case_verdict['eval_mode']} gate failed on {reg_ids} within leeway)"
                         )
                     else:
                         effective_status = "REJECT"
-                        reason_notes.append(f"Auto-REJECT by Open-Dream-RSI per-case gate: regressed {reg_ids}")
+                        reason_notes.append(
+                            f"Auto-REJECT by {per_case_verdict['eval_mode']} per-case gate: regressed {reg_ids}"
+                        )
 
-            # 3. Strict PASS / PARETO_PASS / STEPPING_STONE / REJECT classification (Fixes Bug #2!)
             if effective_status == "PASS":
                 beats_head = (
                     per_case_ok
@@ -925,7 +1531,6 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                     )
                 )
                 if not beats_head:
-                    # Check if it qualifies as a genuine faster non-dominated Pareto point within floor/leeway
                     meets_floor = (
                         args.quality_floor is not None
                         and (
@@ -937,20 +1542,18 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                     faster_than_head = head_s is not None and args.speed_s < float(head_s)
                     if per_case_ok and meets_floor and faster_than_head:
                         effective_status = "PARETO_PASS"
-                        is_pareto_gain = True
-                        reason_notes.append("Classified as PARETO_PASS (faster speed trade-off within quality floor/leeway)")
+                        reason_notes.append("Classified as PARETO_PASS (faster trade-off within floor/leeway)")
                     elif (
                         args.allow_stepping_stone
                         and head_q is not None
                         and _within_dgm_leeway(args.quality, float(head_q), leeway, direction)
                     ):
                         effective_status = "STEPPING_STONE"
-                        reason_notes.append("Downgraded PASS->STEPPING_STONE (did not beat HEAD; within DGM noise_leeway)")
+                        reason_notes.append("Downgraded PASS->STEPPING_STONE (within DGM noise_leeway)")
                     else:
                         effective_status = "REJECT"
                         reason_notes.append(
-                            f"Auto-REJECT: quality={args.quality}, speed={args.speed_s}s did not beat HEAD "
-                            f"(quality={head_q}, speed={head_s}s) and outside stepping-stone policy"
+                            f"Auto-REJECT: quality={args.quality}, speed={args.speed_s}s did not beat HEAD ({head_q}, {head_s}s)"
                         )
 
             elif effective_status == "STEPPING_STONE" and head_q is not None:
@@ -968,9 +1571,12 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             "parent_node": parent_id,
             "requested_status": requested_status,
             "status": effective_status,
+            "adjudicator": args.adjudicator if effective_status == "ADJUDICATED_PASS" else None,
+            "adjudication_evidence": args.adjudication_evidence if effective_status == "ADJUDICATED_PASS" else None,
             "quality": args.quality,
             "speed_s": args.speed_s,
             "axes": axes,
+            "eval_mode": per_case_verdict["eval_mode"] if per_case_verdict else eval_mode,
             "per_case_regressed": per_case_verdict["regressed_count"] if per_case_verdict else 0,
             "reason": final_reason,
             "prev_hash": prev_hash,
@@ -981,16 +1587,22 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             f.flush()
             os.fsync(f.fileno())
 
-        # 4. Update DGM Lineage Archive (using space-saving hardlinks among immutable archive snapshots!)
+        # Resolve snapshot source: in `lite` 1-lane mode, auto-snapshot the single lane if fused wasn't updated!
         streaks: dict[str, int] = crowns.get("axis_failure_streaks", {})
         thresh = int(crowns.get("quarantine_streak_threshold", 3))
         advanced_head = False
 
-        if effective_status in ("PASS", "PARETO_PASS", "STEPPING_STONE"):
-            snap_src = Path(args.snapshot_dir).resolve() if args.snapshot_dir else Path(manifest["fused_code_dir"])
+        if effective_status in ("PASS", "ADJUDICATED_PASS", "PARETO_PASS", "STEPPING_STONE"):
+            if args.snapshot_dir:
+                snap_src = Path(args.snapshot_dir).resolve()
+            elif len(manifest.get("lanes", {})) == 1 and manifest.get("profile") == "lite":
+                only_lane = next(iter(manifest["lanes"].values()))
+                snap_src = Path(only_lane["code_dir"])
+            else:
+                snap_src = Path(manifest["fused_code_dir"])
+
             snap_dst = work_root / "archive" / args.candidate / "code"
             if snap_src.is_dir():
-                # Hardlink unchanged files from immutable parent archive snapshot to save 99% disk!
                 parent_snap = Path(dgm["nodes"].get(parent_id, {}).get("snapshot_dir", ""))
                 copy_clean_tree(snap_src, snap_dst, include_weights=inc_w, hardlink_immutable=False)
                 if parent_snap.is_dir():
@@ -1010,43 +1622,66 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             if beats_head:
                 if old_head_id in dgm["nodes"] and old_head_id != args.candidate:
                     dgm["nodes"][old_head_id]["role"] = "FORMER_HEAD"
+                if effective_status == "ADJUDICATED_PASS":
+                    dgm.setdefault("baseline_reanchor_history", []).append(
+                        {
+                            "timestamp_utc": entry["timestamp_utc"],
+                            "from_head": old_head_id,
+                            "to_head": args.candidate,
+                            "adjudicator": args.adjudicator,
+                            "evidence": args.adjudication_evidence,
+                        }
+                    )
                 dgm["head_generation"] = int(dgm.get("head_generation", 0)) + 1
                 node_role = "HEAD"
                 dgm["head_id"] = args.candidate
                 advanced_head = True
+                if (
+                    snap_dst.is_dir()
+                    and len(manifest.get("lanes", {})) == 1
+                    and manifest.get("profile") == "lite"
+                ):
+                    only_lane_dir = Path(next(iter(manifest["lanes"].values()))["code_dir"]).resolve()
+                    if snap_src.resolve() == only_lane_dir:
+                        manifest["active_parent_node"] = args.candidate
+                        manifest["active_parent_dir"] = str(snap_dst)
+                        manifest["active_parent_file_digests"] = compute_file_digests(snap_dst, include_weights=inc_w)
+                        atomic_write_json(manifest_path, manifest)
             elif effective_status == "PARETO_PASS":
                 node_role = "PARETO_FRONT"
             else:
                 node_role = "STEPPING_STONE"
 
+            stored_pc_raw = cand_pc_raw if cand_pc_raw is not None else ref_pc_raw
             dgm["nodes"][args.candidate] = {
                 "node_id": args.candidate,
                 "parent_id": parent_id,
                 "role": node_role,
+                "adjudicated": effective_status == "ADJUDICATED_PASS",
                 "generation": int(dgm.get("head_generation", 0)),
                 "quality": args.quality,
                 "speed_s": args.speed_s,
                 "children_count": 0,
                 "snapshot_dir": str(snap_dst),
-                "per_case": cand_per_case if cand_per_case is not None else ref_per_case,
+                "per_case_raw": stored_pc_raw,
+                "per_case": flatten_per_case_means(stored_pc_raw),
                 "created_utc": entry["timestamp_utc"],
             }
 
-        # 5. Update Streaks, Dual-Crowns & Full Non-Dominated Pareto Front
-        if effective_status in ("PASS", "PARETO_PASS"):
+        if effective_status in ("PASS", "ADJUDICATED_PASS", "PARETO_PASS"):
             for ax in axes:
                 streaks[ax] = 0
             rec = {
                 "candidate": args.candidate,
                 "quality": args.quality,
                 "speed_s": args.speed_s,
+                "adjudicated": effective_status == "ADJUDICATED_PASS",
                 "timestamp_utc": entry["timestamp_utc"],
             }
-            front, inserted_pf = update_pareto_front(crowns.get("pareto_front", []), rec, direction)
+            front, _ = update_pareto_front(crowns.get("pareto_front", []), rec, direction)
             crowns["pareto_front"] = front
-            is_pareto_gain = is_pareto_gain or inserted_pf
 
-            if effective_status == "PASS":
+            if effective_status in ("PASS", "ADJUDICATED_PASS"):
                 mq = crowns.get("max_quality_crown")
                 if mq is None or _is_better_quality(args.quality, mq["quality"], direction) or (
                     abs(args.quality - float(mq["quality"])) <= 1e-12 and args.speed_s < mq["speed_s"]
@@ -1074,18 +1709,17 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 neg.append(msg)
             crowns["negative_memory"] = neg[-25:]
 
-        # 6. Speedup-Aware Marginal Utility & Phase Circuit Breaker (Fixes Bug #1!)
         if effective_status != "INFRA_SKIP":
             crowns["evaluated_rounds"] = int(crowns.get("evaluated_rounds", 0)) + 1
             raw_q_gain = (
                 max(0.0, _signed_quality_gain(args.quality, float(head_q), direction))
-                if head_q is not None and effective_status == "PASS"
+                if head_q is not None and effective_status in ("PASS", "ADJUDICATED_PASS")
                 else 0.0
             )
             rel_q_gain = raw_q_gain / max(abs(float(head_q)), 1.0) if head_q is not None else (1.0 if advanced_head else 0.0)
             rel_s_gain = (
                 max(0.0, (float(head_s) - args.speed_s) / max(float(head_s), 1e-6))
-                if head_s is not None and effective_status in ("PASS", "PARETO_PASS")
+                if head_s is not None and effective_status in ("PASS", "ADJUDICATED_PASS", "PARETO_PASS")
                 else 0.0
             )
             progress_signal = raw_q_gain if raw_q_gain > 1e-9 else (rel_q_gain + 0.5 * rel_s_gain)
@@ -1098,8 +1732,10 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 8,
             )
 
-            made_real_progress = (advanced_head and (raw_q_gain > 1e-9 or rel_s_gain > 1e-6 or head_q is None)) or (
-                effective_status == "PARETO_PASS" and rel_s_gain > 1e-4
+            made_real_progress = (
+                effective_status == "ADJUDICATED_PASS"
+                or (advanced_head and (raw_q_gain > 1e-9 or rel_s_gain > 1e-6 or head_q is None))
+                or (effective_status == "PARETO_PASS" and rel_s_gain > 1e-4)
             )
             if made_real_progress:
                 crowns["stagnant_rounds"] = 0
@@ -1108,7 +1744,9 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
 
             max_stag = int(crowns.get("max_stagnant_rounds", 4))
             min_util = float(crowns.get("min_utility_threshold", 1e-5))
-            if crowns["stagnant_rounds"] >= max_stag or (
+            if crowns.get("objective_mismatch_alert"):
+                crowns["recommended_phase"] = "REALIGN_OBJECTIVE"
+            elif crowns["stagnant_rounds"] >= max_stag or (
                 crowns["evaluated_rounds"] >= 3
                 and crowns["ema_marginal_utility"] is not None
                 and crowns["ema_marginal_utility"] < min_util
@@ -1129,7 +1767,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         atomic_write_json(dgm_path, dgm)
 
     print(
-        f"=== LEDGER v1.3 [OK] seq={entry['seq']} status={effective_status} head={dgm['head_id']} "
+        f"=== LEDGER v1.4 [OK] seq={entry['seq']} status={effective_status} head={dgm['head_id']} "
         f"(gen={dgm['head_generation']}) phase={crowns['recommended_phase']} "
         f"stagnant={crowns['stagnant_rounds']} quarantined={crowns['quarantined_axes']} ==="
     )
@@ -1189,7 +1827,7 @@ def cmd_select_parent(args: argparse.Namespace) -> int:
         }
         for n, p in zip(nodes, probs)
     ]
-    active_lessons = compute_active_lessons(work_root, cur_gen)[:5]
+    active_lessons, falsified_mechs = compute_active_lessons(work_root, cur_gen)
     out = {
         "head_id": dgm["head_id"],
         "head_generation": cur_gen,
@@ -1199,7 +1837,11 @@ def cmd_select_parent(args: argparse.Namespace) -> int:
         "candidates": table,
         "top_active_evoskill_lessons": [
             {"id": x["id"], "effective_gain": x["effective_gain"], "rule": x["rule"]}
-            for x in active_lessons
+            for x in active_lessons[:5]
+        ],
+        "falsified_mechanisms_do_not_retry": [
+            {"id": f["id"], "rule": f["rule"], "holdout_delta": f["holdout_gain"]}
+            for f in falsified_mechs[:8]
         ],
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -1223,7 +1865,6 @@ def cmd_checkout_parent(args: argparse.Namespace) -> int:
             print(f"[ERROR] Snapshot directory missing for node '{args.node}': {snap_dir}", file=sys.stderr)
             return 2
 
-        # Always copy with hardlink_immutable=False into writable lanes so edits never mutate archive!
         for lspec in manifest["lanes"].values():
             copy_clean_tree(snap_dir, Path(lspec["code_dir"]), include_weights=inc_w, hardlink_immutable=False)
         copy_clean_tree(snap_dir, Path(manifest["fused_code_dir"]), include_weights=inc_w, hardlink_immutable=False)
@@ -1237,15 +1878,21 @@ def cmd_checkout_parent(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# v1.4 Upgrade #3: Strict `> 0` Positive Lessons + Persistent Falsified Memory
+# ---------------------------------------------------------------------------
+
+
 def cmd_distill_lesson(args: argparse.Namespace) -> int:
     work_root = Path(args.work_root).resolve()
     lessons_path = work_root / "evoskill_lessons.json"
     dgm_path = work_root / "dgm_archive.json"
 
-    if args.holdout_gain < 0.0:
+    if args.kind == "positive" and args.holdout_gain <= 0.0:
         print(
-            f"[REJECT] EvoSkill holdout gate rejected lesson '{args.id}' "
-            f"(holdout_gain={args.holdout_gain} < 0.0)",
+            f"[REJECT] EvoSkill v1.4 positive gate strictly requires holdout_gain > 0.0 "
+            f"(got {args.holdout_gain} for '{args.id}'). If this mechanism was disproven, "
+            f"persist it via `--kind falsified` so future sessions never re-try it!",
             file=sys.stderr,
         )
         return 1
@@ -1257,85 +1904,176 @@ def cmd_distill_lesson(args: argparse.Namespace) -> int:
         data = (
             json.loads(lessons_path.read_text(encoding="utf-8"))
             if lessons_path.is_file()
-            else {"max_lessons": args.max_lessons, "staleness_decay": 0.85, "lessons": []}
+            else {
+                "schema_version": "evoskill-v1.4",
+                "max_lessons": args.max_lessons,
+                "max_falsified": 20,
+                "staleness_decay": 0.85,
+                "lessons": [],
+                "falsified_mechanisms": [],
+            }
         )
         decay_base = float(data.get("staleness_decay", 0.85))
         max_cap = int(args.max_lessons or data.get("max_lessons", 15))
-        raw_lessons: list[dict[str, Any]] = [x for x in data.get("lessons", []) if x.get("id") != args.id]
-        raw_lessons.append(
-            {
-                "id": args.id,
-                "when": args.when,
-                "contrast": args.contrast,
-                "rule": args.rule,
-                "holdout_gain": args.holdout_gain,
-                "verified_at_gen": cur_gen,
-                "updated_utc": utc_now(),
-            }
-        )
+        max_fals = int(data.get("max_falsified", 20))
 
-        # Rank & evict by staleness-decayed effective gain (`holdout_gain * 0.85 ** gen_age`)
-        def _eff_key(item: dict[str, Any]) -> tuple[float, str]:
-            age = max(0, cur_gen - int(item.get("verified_at_gen", 0)))
-            return (float(item["holdout_gain"]) * (decay_base ** age), item["updated_utc"])
-
-        raw_lessons.sort(key=_eff_key, reverse=True)
-        raw_lessons = raw_lessons[:max_cap]
+        if args.kind == "positive":
+            raw_lessons = [x for x in data.get("lessons", []) if x.get("id") != args.id]
+            raw_lessons.append(
+                {
+                    "id": args.id,
+                    "kind": "positive",
+                    "when": args.when,
+                    "contrast": args.contrast,
+                    "rule": args.rule,
+                    "holdout_gain": args.holdout_gain,
+                    "verified_at_gen": cur_gen,
+                    "updated_utc": utc_now(),
+                }
+            )
+            raw_lessons.sort(
+                key=lambda item: (
+                    float(item["holdout_gain"]) * (decay_base ** max(0, cur_gen - int(item.get("verified_at_gen", 0)))),
+                    item["updated_utc"],
+                ),
+                reverse=True,
+            )
+            data["lessons"] = raw_lessons[:max_cap]
+        else:
+            fals_list = [x for x in data.get("falsified_mechanisms", []) if x.get("id") != args.id]
+            fals_list.insert(
+                0,
+                {
+                    "id": args.id,
+                    "kind": "falsified",
+                    "when": args.when,
+                    "contrast": args.contrast,
+                    "rule": args.rule,
+                    "holdout_gain": args.holdout_gain,
+                    "verified_at_gen": cur_gen,
+                    "updated_utc": utc_now(),
+                },
+            )
+            data["falsified_mechanisms"] = fals_list[:max_fals]
 
         data["max_lessons"] = max_cap
         data["staleness_decay"] = decay_base
-        data["lessons"] = raw_lessons
         atomic_write_json(lessons_path, data)
 
         if args.export_md:
             md_p = Path(args.export_md).resolve()
-            ranked = compute_active_lessons(work_root, cur_gen, decay_base)
+            ranked_pos, falsified_all = compute_active_lessons(work_root, cur_gen, decay_base)
             lines: list[str] = []
             if args.always_on_rule_header:
                 lines.extend(["---", "trigger: always_on", "---", ""])
             lines.extend(
                 [
-                    "# Dual-Swarm EvoSkill Distilled Domain Lessons",
+                    "# Dual-Swarm EvoSkill Domain Memory (v1.4)",
                     "",
-                    f"> Auto-generated bounded memory ({len(ranked)}/{max_cap} holdout-verified rules, "
-                    f"current_gen={cur_gen}, staleness_decay={decay_base}).",
+                    f"> Positive invariants: `{len(ranked_pos)}/{max_cap}` (`holdout_gain > 0`, decay `{decay_base}^gen`) · "
+                    f"Falsified dead-ends: `{len(falsified_all)}/{max_fals}` (`current_gen={cur_gen}`).",
+                    "",
+                    "## A. Verified Positive Invariants (`holdout_gain > 0`)",
                     "",
                 ]
             )
-            for idx, item in enumerate(ranked, 1):
+            if not ranked_pos:
+                lines.append("_No positive holdout-verified rules recorded yet._\n")
+            for idx, item in enumerate(ranked_pos, 1):
                 lines.extend(
                     [
-                        f"## {idx}. `{item['id']}` (Effective Gain: `+{item['effective_gain']}`, "
+                        f"### A{idx}. `{item['id']}` (Effective Gain: `+{item['effective_gain']}`, "
                         f"Raw: `+{item['holdout_gain']}`, Gen Age: `{item['gen_age']}`)",
                         f"- **When / Regime**: {item['when']}",
-                        f"- **Contrastive Trajectory Diff**: {item['contrast']}",
-                        f"- **Actionable Invariant**: {item['rule']}",
+                        f"- **Contrastive Evidence**: {item['contrast']}",
+                        f"- **Actionable Rule**: {item['rule']}",
+                        "",
+                    ]
+                )
+
+            lines.extend(["## B. Falsified Mechanisms — DO NOT RE-TRY (Empirical Dead Ends)", ""])
+            if not falsified_all:
+                lines.append("_No falsified mechanisms recorded yet._\n")
+            for idx, item in enumerate(falsified_all, 1):
+                lines.extend(
+                    [
+                        f"### B{idx}. [DEAD END] `{item['id']}` (Observed Delta: `{item['holdout_gain']}`, Gen: `{item['verified_at_gen']}`)",
+                        f"- **Context**: {item['when']}",
+                        f"- **Falsification Proof**: {item['contrast']}",
+                        f"- **Guardrail (What NOT To Do)**: {item['rule']}",
                         "",
                     ]
                 )
             atomic_write_text(md_p, "\n".join(lines))
 
-    print(f"=== EVOSKILL DISTILL v1.3 [OK] stored={len(raw_lessons)}/{max_cap} id={args.id} gen={cur_gen} ===")
+    print(
+        f"=== EVOSKILL DISTILL v1.4 [OK] kind={args.kind} id={args.id} "
+        f"pos={len(data.get('lessons', []))}/{max_cap} falsified={len(data.get('falsified_mechanisms', []))} ==="
+    )
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Dual-Swarm & RSI v1.3 workspace, DGM & ratchet manager")
+    ap = argparse.ArgumentParser(description="Dual-Swarm & RSI v1.4 governance, objective-alignment & statistical ratchet CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser("init", help="Initialize disjoint lanes (supports globs), locks, DGM & ledger")
+    p_init = sub.add_parser("init", help="Initialize workspace (defaults to lite path on 1 lane)")
     p_init.add_argument("--work-root", required=True)
     p_init.add_argument("--base-dir", required=True)
     p_init.add_argument("--base-tag", default="baseline")
+    p_init.add_argument("--profile", choices=("auto", "lite", "full"), default="auto")
+    p_init.add_argument("--eval-mode", choices=("auto", "deterministic", "stochastic"), default="auto")
+    p_init.add_argument("--anchor-cases", default="", help="Comma-separated deterministic anchor case IDs")
     p_init.add_argument("--direction", choices=("maximize", "minimize"), default="maximize")
     p_init.add_argument("--base-quality", type=float, default=None)
     p_init.add_argument("--base-speed-s", type=float, default=None)
     p_init.add_argument("--baseline-per-case-json", default="")
     p_init.add_argument("--noise-leeway", type=float, default=0.005)
-    p_init.add_argument("--include-weights", action="store_true", help="Do not skip large checkpoint files")
-    p_init.add_argument("--lane", action="append", required=True, help="'<name>=file1.py,src/sub/**' (repeatable)")
+    p_init.add_argument("--include-weights", action="store_true")
+    p_init.add_argument("--lane", action="append", required=True)
     p_init.add_argument("--lock", action="append", default=[])
     p_init.set_defaults(func=cmd_init)
+
+    p_ao = sub.add_parser("align-objective", help="Declare true scoring sensitivity & flag low-leverage traps")
+    p_ao.add_argument("--work-root", required=True)
+    p_ao.add_argument("--formula", required=True, help="Human-readable true scoring formula")
+    p_ao.add_argument(
+        "--component",
+        action="append",
+        default=[],
+        help="'name:weight=<pts_per_unit>,headroom=<units>,role=<quality|speed|other>,observable=<local|online_only>,kind=<absolute|relative_rank>'",
+    )
+    p_ao.add_argument("--spec-json", default="")
+    p_ao.set_defaults(func=cmd_align_objective)
+
+    p_pt = sub.add_parser("probe-transfer", help="Record local -> external score transfer & trip mismatch alert")
+    p_pt.add_argument("--work-root", required=True)
+    p_pt.add_argument("--candidate", required=True)
+    p_pt.add_argument("--reference", default="baseline")
+    p_pt.add_argument("--local-delta", type=float, required=True)
+    p_pt.add_argument("--external-delta", type=float, required=True)
+    p_pt.add_argument("--external-score", type=float, default=None)
+    p_pt.add_argument("--notes", default="")
+    p_pt.add_argument("--fail-on-mismatch", action="store_true")
+    p_pt.set_defaults(func=cmd_probe_transfer)
+
+    p_pe = sub.add_parser("predict-external", help="Log honest interval prediction (blocks unanchored point hype)")
+    p_pe.add_argument("--work-root", required=True)
+    p_pe.add_argument("--candidate", required=True)
+    p_pe.add_argument("--low", type=float, required=True)
+    p_pe.add_argument("--high", type=float, required=True)
+    p_pe.add_argument("--point", type=float, default=None)
+    p_pe.add_argument("--basis", required=True)
+    p_pe.add_argument("--unobservable-factors", default="")
+    p_pe.add_argument("--min-unobservable-width", type=float, default=3.0)
+    p_pe.set_defaults(func=cmd_predict_external)
+
+    p_re = sub.add_parser("reconcile-external", help="Reconcile external actual score against prediction band")
+    p_re.add_argument("--work-root", required=True)
+    p_re.add_argument("--candidate", required=True)
+    p_re.add_argument("--actual", type=float, required=True)
+    p_re.add_argument("--notes", default="")
+    p_re.set_defaults(func=cmd_reconcile_external)
 
     p_wd = sub.add_parser("watchdog", help="Verify immutable locks, allowlists & secret hygiene")
     p_wd.add_argument("--manifest", required=True)
@@ -1354,19 +2092,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_rl.add_argument("--lane", action="append", required=True)
     p_rl.set_defaults(func=cmd_reconfigure_lanes)
 
-    p_gr = sub.add_parser("gate-replay", help="Open-Dream-RSI standalone per-case non-regression gate")
+    p_gr = sub.add_parser("gate-replay", help="Deterministic (1e-6) OR Stochastic (paired bootstrap + sign test) gate")
     p_gr.add_argument("--baseline-per-case-json", required=True)
     p_gr.add_argument("--per-case-json", required=True)
+    p_gr.add_argument("--eval-mode", choices=("auto", "deterministic", "stochastic"), default="auto")
+    p_gr.add_argument("--anchor-cases", default="")
     p_gr.add_argument("--direction", choices=("maximize", "minimize"), default="maximize")
     p_gr.add_argument("--case-tol", type=float, default=1e-6)
+    p_gr.add_argument("--ci-level", type=float, default=0.90)
+    p_gr.add_argument("--bootstrap-samples", type=int, default=2000)
+    p_gr.add_argument("--min-detectable-effect", type=float, default=0.0)
+    p_gr.add_argument("--noise-leeway", type=float, default=0.005)
+    p_gr.add_argument("--strict-ci", action="store_true")
     p_gr.add_argument("--out", default="")
     p_gr.set_defaults(func=cmd_gate_replay)
 
-    p_lr = sub.add_parser("ledger-record", help="Record hash-chained verdict, DGM node & utility circuit breaker")
+    p_lr = sub.add_parser("ledger-record", help="Record hash-chained verdict (supports ADJUDICATED_PASS & stochastic gate)")
     p_lr.add_argument("--work-root", required=True)
     p_lr.add_argument("--candidate", required=True)
     p_lr.add_argument("--parent-node", default="")
-    p_lr.add_argument("--status", choices=("PASS", "STEPPING_STONE", "REJECT", "INFRA_SKIP"), required=True)
+    p_lr.add_argument(
+        "--status",
+        choices=("PASS", "ADJUDICATED_PASS", "STEPPING_STONE", "REJECT", "INFRA_SKIP"),
+        required=True,
+    )
+    p_lr.add_argument("--adjudicator", default="", help="Required for ADJUDICATED_PASS")
+    p_lr.add_argument("--adjudication-evidence", default="", help="Required multi-seed/domain proof for ADJUDICATED_PASS")
+    p_lr.add_argument("--eval-mode", choices=("auto", "deterministic", "stochastic"), default="auto")
+    p_lr.add_argument("--anchor-cases", default="")
+    p_lr.add_argument("--require-alignment", action="store_true")
     p_lr.add_argument("--quality", type=float, required=True)
     p_lr.add_argument("--speed-s", type=float, required=True)
     p_lr.add_argument("--cost", type=float, default=None)
@@ -1380,7 +2134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lr.add_argument("--reason", required=True)
     p_lr.set_defaults(func=cmd_ledger_record)
 
-    p_sp = sub.add_parser("select-parent", help="DGM anti-collapse 1/(1+children) parent sampler")
+    p_sp = sub.add_parser("select-parent", help="DGM anti-collapse sampler + active positive & falsified memory")
     p_sp.add_argument("--work-root", required=True)
     p_sp.add_argument("--k", type=int, default=1)
     p_sp.add_argument("--seed", type=int, default=42)
@@ -1392,8 +2146,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cp.add_argument("--node", required=True)
     p_cp.set_defaults(func=cmd_checkout_parent)
 
-    p_dl = sub.add_parser("distill-lesson", help="EvoSkill contrastive trajectory -> bounded lesson card")
+    p_dl = sub.add_parser("distill-lesson", help="Persist verified positive (>0 gain) OR falsified dead-end lessons")
     p_dl.add_argument("--work-root", required=True)
+    p_dl.add_argument("--kind", choices=("positive", "falsified"), default="positive")
     p_dl.add_argument("--id", required=True)
     p_dl.add_argument("--when", required=True)
     p_dl.add_argument("--contrast", required=True)
@@ -1401,7 +2156,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--holdout-gain", type=float, required=True)
     p_dl.add_argument("--max-lessons", type=int, default=15)
     p_dl.add_argument("--export-md", default="")
-    p_dl.add_argument("--always-on-rule-header", action="store_true", help="Prepend always_on rule frontmatter")
+    p_dl.add_argument("--always-on-rule-header", action="store_true")
     p_dl.set_defaults(func=cmd_distill_lesson)
 
     return ap

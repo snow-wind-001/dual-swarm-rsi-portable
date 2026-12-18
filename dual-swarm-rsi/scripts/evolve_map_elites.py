@@ -208,29 +208,48 @@ def evaluate_one(
             cfg_path.unlink()
 
 
-def _case_scalar(val: Any) -> float:
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bootstrap_dual_swarm import evaluate_per_case_gate  # noqa: E402
+
+
+def _to_case_list(val: Any) -> list[float]:
     if isinstance(val, (list, tuple)):
-        vals = [float(x) for x in val]
-        return sum(vals) / len(vals) if vals else 0.0
-    return float(val)
+        return [float(x) for x in val]
+    return [float(val)]
 
 
 def passes_per_case_minigate(
-    seed_pc: dict[str, float] | None,
+    seed_pc_raw: dict[str, list[float]] | None,
     cand_pc: dict[str, Any] | None,
     direction: str,
     tol: float,
+    eval_mode: str = "auto",
+    noise_leeway: float = 0.005,
 ) -> bool:
-    if not seed_pc or not isinstance(cand_pc, dict):
+    """Non-regression mini-gate for 2D Quality x Speed MAP-Elites (allows equal-quality faster elites)."""
+    if not seed_pc_raw or not isinstance(cand_pc, dict):
         return True
-    for k, b_val in seed_pc.items():
-        if k not in cand_pc:
-            return False
-        c_val = _case_scalar(cand_pc[k])
-        gain = (c_val - float(b_val)) if direction == "maximize" else (float(b_val) - c_val)
-        if gain < -abs(tol):
-            return False
-    return True
+    cand_raw = {str(k): _to_case_list(v) for k, v in cand_pc.items()}
+    verdict = evaluate_per_case_gate(
+        seed_pc_raw,
+        cand_raw,
+        direction=direction,
+        eval_mode=eval_mode,
+        tol=tol,
+        noise_leeway=noise_leeway,
+        bootstrap_samples=400,
+        min_effective_pairs=0,
+        max_perm_pvalue=1.0,
+    )
+    if verdict["missing_cases"] or verdict.get("unequal_replicate_cases") or verdict["anchor_failures"]:
+        return False
+    if verdict["eval_mode"] == "deterministic":
+        return verdict["regressed_count"] == 0
+    return (
+        not verdict["collapsed_families"]
+        and float(verdict["mean_paired_gain"]) >= -abs(tol) - 1e-12
+        and float(verdict["ci_low"]) >= -abs(noise_leeway) - abs(tol)
+    )
 
 
 def compute_grid_cell(
@@ -253,6 +272,7 @@ def compute_grid_cell(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Universal Multi-Core 2D MAP-Elites & Pareto RSI Optimizer v1.4")
+    ap.add_argument("--version", action="version", version="%(prog)s 1.4.0+20261218.r2")
     ap.add_argument("--space-json", required=True, help="JSON parameter space definition")
     ap.add_argument("--eval-cmd", required=True, help="Command template containing {config_json}")
     ap.add_argument("--cwd", default=".", help="Working directory for --eval-cmd")
@@ -265,7 +285,9 @@ def main() -> int:
     ap.add_argument("--quality-bins", type=int, default=8)
     ap.add_argument("--speed-bins", type=int, default=8)
     ap.add_argument("--quality-floor", type=float, default=None)
-    ap.add_argument("--strict-per-case", action="store_true", help="Reject any candidate regressing a single seed case")
+    ap.add_argument("--strict-per-case", action="store_true", help="Enforce deterministic or stochastic per-case gate vs seed")
+    ap.add_argument("--eval-mode", choices=("auto", "deterministic", "stochastic"), default="auto")
+    ap.add_argument("--noise-leeway", type=float, default=0.005)
     ap.add_argument("--case-tol", type=float, default=1e-6)
     ap.add_argument("--quarantine-streak", type=int, default=5, help="Online failure streak before freezing knob")
     ap.add_argument("--timeout-s", type=float, default=60.0)
@@ -298,7 +320,7 @@ def main() -> int:
 
     q_ref = float(seed_res["quality"])
     s_ref = float(seed_res["speed_s"])
-    seed_pc = {str(k): _case_scalar(v) for k, v in (seed_res.get("per_case") or {}).items()} or None
+    seed_pc = {str(k): _to_case_list(v) for k, v in (seed_res.get("per_case") or {}).items()} or None
 
     n_islands = max(1, args.islands)
     islands: list[dict[tuple[int, int], dict[str, Any]]] = [{} for _ in range(n_islands)]
@@ -344,7 +366,10 @@ def main() -> int:
                 continue
             ok = bool(res.get("valid")) and (
                 not args.strict_per_case
-                or passes_per_case_minigate(seed_pc, res.get("per_case"), args.direction, args.case_tol)
+                or passes_per_case_minigate(
+                    seed_pc, res.get("per_case"), args.direction, args.case_tol,
+                    eval_mode=args.eval_mode, noise_leeway=args.noise_leeway,
+                )
             )
             if not ok:
                 for ax in res.get("axes", []):

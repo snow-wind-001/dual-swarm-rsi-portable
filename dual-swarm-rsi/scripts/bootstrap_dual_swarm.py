@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+SKILL_BUILD_VERSION = "1.4.0+20261218.r2"
 
 SKIP_DIR_NAMES = frozenset({
     ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -353,6 +354,21 @@ def parse_lane_spec(spec: str) -> tuple[str, list[str]]:
 def sha256_json_line(payload: dict[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_per_case_sha256(pc_raw: dict[str, list[float]] | None) -> str | None:
+    if pc_raw is None:
+        return None
+    return sha256_json_line({"per_case_raw": pc_raw})
+
+
+def compute_prediction_integrity_sha(pdata: dict[str, Any]) -> str:
+    return sha256_json_line(
+        {
+            "predictions": pdata.get("predictions", []),
+            "revision_history": pdata.get("revision_history", []),
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -796,6 +812,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     base_cnt, base_sha = compute_path_sha256(base_dir, include_weights=inc_w)
     base_pc_raw = load_per_case_raw(args.baseline_per_case_json)
+    base_pc_sha = compute_per_case_sha256(base_pc_raw)
     anchors = [a.strip() for a in (args.anchor_cases or "").split(",") if a.strip()]
 
     with workspace_lock(work_root):
@@ -856,6 +873,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "speed_s": args.base_speed_s,
                 "code_file_count": base_cnt,
                 "code_sha256": base_sha,
+                "per_case_sha256": base_pc_sha,
+                "overrides_used": [],
                 "axes": [],
                 "reason": f"Initialized Dual-Swarm Ratchet v1.4 workspace (profile={profile}, eval_mode={args.eval_mode})",
                 "prev_hash": "0" * 64,
@@ -923,6 +942,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                         "speed_s": args.base_speed_s,
                         "code_file_count": base_cnt,
                         "code_sha256": base_sha,
+                        "per_case_sha256": base_pc_sha,
                         "children_count": 0,
                         "snapshot_dir": str(base_snap),
                         "per_case_raw": base_pc_raw,
@@ -949,17 +969,18 @@ def cmd_init(args: argparse.Namespace) -> int:
 
         pred_path = work_root / "prediction_ledger.json"
         if not pred_path.exists():
-            atomic_write_json(
-                pred_path,
-                {
-                    "schema_version": "prediction-calibration-v1.4",
-                    "reconciled_count": 0,
-                    "coverage_rate": None,
-                    "mean_signed_error": None,
-                    "optimism_bias_alert": False,
-                    "predictions": [],
-                },
-            )
+            init_pred: dict[str, Any] = {
+                "schema_version": "prediction-calibration-v1.4",
+                "reconciled_count": 0,
+                "coverage_rate": None,
+                "mean_signed_error": None,
+                "optimism_bias_alert": False,
+                "calibration_poor_alert": False,
+                "predictions": [],
+                "revision_history": [],
+            }
+            init_pred["integrity_sha256"] = compute_prediction_integrity_sha(init_pred)
+            atomic_write_json(pred_path, init_pred)
 
     print(
         f"=== DUAL-SWARM v1.4 INIT [OK] profile={profile} eval_mode={args.eval_mode} "
@@ -1204,6 +1225,9 @@ def cmd_predict_external(args: argparse.Namespace) -> int:
             if pred_path.is_file()
             else {"reconciled_count": 0, "optimism_bias_alert": False, "predictions": [], "revision_history": []}
         )
+        if "integrity_sha256" in pdata and pdata["integrity_sha256"] != compute_prediction_integrity_sha(pdata):
+            print("[ERROR] prediction_ledger.json integrity_sha256 mismatch (out-of-band tamper detected)!", file=sys.stderr)
+            return 2
         _recompute_prediction_stats(pdata, direction=direction)
 
         # Immutable reconciled entries: NEVER allow overwriting an already-reconciled prediction!
@@ -1239,7 +1263,7 @@ def cmd_predict_external(args: argparse.Namespace) -> int:
 
         width = args.high - args.low
         mag = max(abs(args.low), abs(args.high))
-        scale_ref = mag if mag > 1.0 else 1.0
+        scale_ref = mag if mag > 1e-12 else 1.0
         if has_unobs:
             if args.min_unobservable_width is not None:
                 min_width = float(args.min_unobservable_width)
@@ -1247,10 +1271,10 @@ def cmd_predict_external(args: argparse.Namespace) -> int:
                 min_width = float(args.min_rel_unobservable_width) * scale_ref
             if pdata.get("optimism_bias_alert") or pdata.get("calibration_poor_alert"):
                 min_width *= 1.5
-            if width < min_width - 1e-9:
+            if width < min_width - 1e-9 * scale_ref:
                 print(
-                    f"[REJECT] Interval [{args.low}, {args.high}] (width={width:.4f}) is overconfidently narrow "
-                    f"given unobservable factors {unobs} (scale={scale_ref:.4f}); minimum required width is {min_width:.4f}.",
+                    f"[REJECT] Interval [{args.low}, {args.high}] (width={width:.6g}) is overconfidently narrow "
+                    f"given unobservable factors {unobs} (scale={scale_ref:.6g}); minimum required width is {min_width:.6g}.",
                     file=sys.stderr,
                 )
                 return 2
@@ -1274,6 +1298,7 @@ def cmd_predict_external(args: argparse.Namespace) -> int:
         preds.append(rec)
         pdata["predictions"] = preds
         _recompute_prediction_stats(pdata, direction=direction)
+        pdata["integrity_sha256"] = compute_prediction_integrity_sha(pdata)
         atomic_write_json(pred_path, pdata)
 
     print(
@@ -1295,6 +1320,9 @@ def cmd_reconcile_external(args: argparse.Namespace) -> int:
         if crowns_path.is_file():
             direction = json.loads(crowns_path.read_text(encoding="utf-8")).get("direction", "maximize")
         pdata = json.loads(pred_path.read_text(encoding="utf-8"))
+        if "integrity_sha256" in pdata and pdata["integrity_sha256"] != compute_prediction_integrity_sha(pdata):
+            print("[ERROR] prediction_ledger.json integrity_sha256 mismatch (out-of-band tamper detected)!", file=sys.stderr)
+            return 2
         matched = None
         for p in pdata.get("predictions", []):
             if p.get("candidate") == args.candidate:
@@ -1319,6 +1347,7 @@ def cmd_reconcile_external(args: argparse.Namespace) -> int:
         matched["notes"] = args.notes
 
         _recompute_prediction_stats(pdata, direction=direction)
+        pdata["integrity_sha256"] = compute_prediction_integrity_sha(pdata)
         atomic_write_json(pred_path, pdata)
 
     opt_miss = (args.actual < matched["low"]) if direction == "maximize" else (args.actual > matched["high"])
@@ -1600,8 +1629,112 @@ def _verify_and_read_ledger(ledger_path: Path) -> tuple[int, str, list[dict[str,
     return len(lines), prev_hash, entries
 
 
+def cmd_hash_tree(args: argparse.Namespace) -> int:
+    """Compute canonical tree SHA-256 for evaluation-time --expected-code-sha256 binding."""
+    target = Path(args.path).resolve()
+    if not target.exists():
+        print(f"[ERROR] --path not found: {target}", file=sys.stderr)
+        return 2
+    cnt, sha = compute_path_sha256(target, include_weights=bool(args.include_weights))
+    if args.json:
+        print(json.dumps({"path": str(target), "file_count": cnt, "code_sha256": sha}, ensure_ascii=False))
+    else:
+        print(sha)
+    return 0
+
+
+def _audit_state_against_ledger(
+    work_root: Path,
+    manifest: dict[str, Any],
+    dgm: dict[str, Any],
+    crowns: dict[str, Any],
+    entries: list[dict[str, Any]],
+) -> list[str]:
+    inc_w = bool(manifest.get("include_weights", False))
+    violations: list[str] = []
+    expected_head = entries[0]["candidate"]
+    latest_node_ledger: dict[str, dict[str, Any]] = {}
+    valid_promoted_candidates: set[str] = set()
+
+    for e in entries:
+        st = e.get("status")
+        cand = e.get("candidate")
+        if st in ("GENESIS", "PASS", "ADJUDICATED_PASS", "PARETO_PASS", "STEPPING_STONE"):
+            valid_promoted_candidates.add(cand)
+            latest_node_ledger[cand] = e
+        if st == "GENESIS":
+            expected_head = cand
+        elif st in ("PASS", "ADJUDICATED_PASS") and e.get("advanced_head", True):
+            expected_head = cand
+        elif st == "REJECT" and e.get("rejected_snapshot_dir"):
+            rdir = Path(e["rejected_snapshot_dir"])
+            if not rdir.is_dir():
+                violations.append(f"rejected archive snapshot missing for seq={e['seq']} ('{cand}'): {rdir}")
+            elif e.get("code_sha256"):
+                _, rsha = compute_path_sha256(rdir, include_weights=inc_w)
+                if rsha != e["code_sha256"]:
+                    violations.append(
+                        f"rejected archive snapshot tampered for seq={e['seq']} ('{cand}'): live={rsha[:16]} != ledger={e['code_sha256'][:16]}"
+                    )
+
+    if dgm.get("head_id") != expected_head:
+        violations.append(
+            f"dgm_archive.json head_id='{dgm.get('head_id')}' != ledger-derived head='{expected_head}' (out-of-band tamper!)"
+        )
+
+    for nid, nspec in dgm.get("nodes", {}).items():
+        if nid not in valid_promoted_candidates:
+            violations.append(f"dgm_archive.json node '{nid}' has no valid promotion entry in rsi_ledger.jsonl")
+            continue
+        le = latest_node_ledger[nid]
+        if nspec.get("quality") != le.get("quality"):
+            violations.append(
+                f"dgm_archive.json quality tampered for '{nid}': dgm={nspec.get('quality')} != ledger={le.get('quality')}"
+            )
+        if nspec.get("speed_s") != le.get("speed_s"):
+            violations.append(
+                f"dgm_archive.json speed_s tampered for '{nid}': dgm={nspec.get('speed_s')} != ledger={le.get('speed_s')}"
+            )
+        if "per_case_sha256" in le:
+            live_pc_sha = compute_per_case_sha256(nspec.get("per_case_raw"))
+            if live_pc_sha != le.get("per_case_sha256"):
+                violations.append(
+                    f"dgm_archive.json per_case_raw tampered for '{nid}': live={str(live_pc_sha)[:16]} != ledger={str(le.get('per_case_sha256'))[:16]}"
+                )
+            expected_means = flatten_per_case_means(nspec.get("per_case_raw"))
+            if expected_means != nspec.get("per_case"):
+                violations.append(f"dgm_archive.json per_case summary mismatch vs per_case_raw for '{nid}'")
+
+        sdir = Path(nspec.get("snapshot_dir", ""))
+        if not sdir.is_dir():
+            violations.append(f"archive snapshot missing for node '{nid}': {sdir}")
+            continue
+        live_cnt, live_sha = compute_path_sha256(sdir, include_weights=inc_w)
+        rec_sha = nspec.get("code_sha256")
+        led_sha = le.get("code_sha256")
+        if rec_sha and live_sha != rec_sha:
+            violations.append(f"archive snapshot tampered for '{nid}': live={live_sha[:16]} != dgm={rec_sha[:16]}")
+        if led_sha and live_sha != led_sha:
+            violations.append(f"archive snapshot mismatch vs ledger for '{nid}': live={live_sha[:16]} != ledger={led_sha[:16]}")
+        if nspec.get("code_file_count") is not None and live_cnt != int(nspec["code_file_count"]):
+            violations.append(f"archive file count changed for '{nid}': live={live_cnt} != recorded={nspec['code_file_count']}")
+
+    for crown_key in ("max_quality_crown", "max_speed_crown"):
+        ck = crowns.get(crown_key)
+        if ck and ck.get("candidate") not in valid_promoted_candidates:
+            violations.append(f"pareto_crowns.json {crown_key} references unverified candidate '{ck.get('candidate')}'")
+
+    pred_path = work_root / "prediction_ledger.json"
+    if pred_path.is_file():
+        pdata = json.loads(pred_path.read_text(encoding="utf-8"))
+        if "integrity_sha256" in pdata and pdata["integrity_sha256"] != compute_prediction_integrity_sha(pdata):
+            violations.append("prediction_ledger.json integrity_sha256 mismatch (out-of-band tamper!)")
+
+    return violations
+
+
 def cmd_verify_ledger(args: argparse.Namespace) -> int:
-    """Forensically verify hash-chain, archived code SHA-256 digests, and DGM/crowns state parity."""
+    """Forensically verify hash-chain, archived code SHA-256 digests, baseline vectors, and DGM/prediction parity."""
     work_root = Path(args.work_root).resolve()
     ledger_path = work_root / "rsi_ledger.jsonl"
     dgm_path = work_root / "dgm_archive.json"
@@ -1620,64 +1753,20 @@ def cmd_verify_ledger(args: argparse.Namespace) -> int:
         return 2
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    inc_w = bool(manifest.get("include_weights", False))
     dgm = json.loads(dgm_path.read_text(encoding="utf-8"))
     crowns = json.loads(crowns_path.read_text(encoding="utf-8"))
 
-    violations: list[str] = []
-    expected_head = entries[0]["candidate"]
-    ledger_code_shas: dict[str, str] = {}
-    valid_promoted_candidates: set[str] = set()
-
-    for e in entries:
-        st = e.get("status")
-        cand = e.get("candidate")
-        if e.get("code_sha256"):
-            ledger_code_shas[cand] = e["code_sha256"]
-        if st in ("GENESIS", "PASS", "ADJUDICATED_PASS", "PARETO_PASS", "STEPPING_STONE"):
-            valid_promoted_candidates.add(cand)
-        if st == "GENESIS":
-            expected_head = cand
-        elif st in ("PASS", "ADJUDICATED_PASS") and e.get("advanced_head", True):
-            expected_head = cand
-
-    if dgm.get("head_id") != expected_head:
-        violations.append(
-            f"dgm_archive.json head_id='{dgm.get('head_id')}' != ledger-derived head='{expected_head}' (out-of-band tamper!)"
-        )
-
-    for nid, nspec in dgm.get("nodes", {}).items():
-        if nid not in valid_promoted_candidates:
-            violations.append(f"dgm_archive.json node '{nid}' has no valid promotion entry in rsi_ledger.jsonl")
-            continue
-        sdir = Path(nspec.get("snapshot_dir", ""))
-        if not sdir.is_dir():
-            violations.append(f"archive snapshot missing for node '{nid}': {sdir}")
-            continue
-        live_cnt, live_sha = compute_path_sha256(sdir, include_weights=inc_w)
-        rec_sha = nspec.get("code_sha256")
-        led_sha = ledger_code_shas.get(nid)
-        if rec_sha and live_sha != rec_sha:
-            violations.append(f"archive snapshot tampered for '{nid}': live={live_sha[:16]} != dgm={rec_sha[:16]}")
-        if led_sha and live_sha != led_sha:
-            violations.append(f"archive snapshot mismatch vs ledger for '{nid}': live={live_sha[:16]} != ledger={led_sha[:16]}")
-        if nspec.get("code_file_count") is not None and live_cnt != int(nspec["code_file_count"]):
-            violations.append(f"archive file count changed for '{nid}': live={live_cnt} != recorded={nspec['code_file_count']}")
-
-    for crown_key in ("max_quality_crown", "max_speed_crown"):
-        ck = crowns.get(crown_key)
-        if ck and ck.get("candidate") not in valid_promoted_candidates:
-            violations.append(f"pareto_crowns.json {crown_key} references unverified candidate '{ck.get('candidate')}'")
-
+    violations = _audit_state_against_ledger(work_root, manifest, dgm, crowns, entries)
     if violations:
         print("=== VERIFY-LEDGER [FAIL] ===", file=sys.stderr)
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
         return 2
 
+    override_entries = sum(1 for e in entries if e.get("overrides_used"))
     print(
-        f"=== VERIFY-LEDGER v1.4 [PASS] entries={count} head={expected_head} "
-        f"verified_snapshots={len(dgm.get('nodes', {}))} tip={tip_hash[:16]} ==="
+        f"=== VERIFY-LEDGER v1.4 [PASS] entries={count} head={dgm.get('head_id')} "
+        f"verified_snapshots={len(dgm.get('nodes', {}))} overrides_audited={override_entries} tip={tip_hash[:16]} ==="
     )
     return 0
 
@@ -1700,6 +1789,20 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             )
             return 2
 
+    if args.allow_derived_quality and len(args.derived_quality_formula.strip()) < 4:
+        print(
+            "[ERROR] --allow-derived-quality requires --derived-quality-formula (>=4 chars) documenting how quality is computed!",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.fresh_seed_confirmed and len(args.fresh_seed_evidence.strip()) < 12 and not args.fresh_per_case_json.strip():
+        print(
+            "[ERROR] --fresh-seed-confirmed requires --fresh-seed-evidence (>=12 chars) or --fresh-per-case-json!",
+            file=sys.stderr,
+        )
+        return 2
+
     with workspace_lock(work_root):
         for req in (ledger_path, crowns_path, dgm_path, manifest_path):
             if not req.is_file():
@@ -1707,7 +1810,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 return 2
 
         try:
-            seq, prev_hash, _ = _verify_and_read_ledger(ledger_path)
+            seq, prev_hash, prev_entries = _verify_and_read_ledger(ledger_path)
         except RuntimeError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 2
@@ -1717,6 +1820,13 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         crowns = json.loads(crowns_path.read_text(encoding="utf-8"))
         dgm = json.loads(dgm_path.read_text(encoding="utf-8"))
         align_data = json.loads(align_path.read_text(encoding="utf-8")) if align_path.is_file() else None
+
+        pre_tamper = _audit_state_against_ledger(work_root, manifest, dgm, crowns, prev_entries)
+        if pre_tamper:
+            print("[REJECT] DGM_STATE_TAMPER_DETECTED before ledger-record:", file=sys.stderr)
+            for v in pre_tamper:
+                print(f"  - {v}", file=sys.stderr)
+            return 2
 
         if args.require_alignment and not manifest.get("objective_aligned"):
             print("[ERROR] Objective alignment required before ledger-record! Run 'align-objective' first.", file=sys.stderr)
@@ -1835,14 +1945,33 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             or ({k: [float(v)] for k, v in head_node["per_case"].items()} if head_node.get("per_case") else None)
         )
 
-        # Holdout reuse budget & multiple-testing alpha tightening (P1 #8)
+        fresh_pc_raw = load_per_case_raw(args.fresh_per_case_json) if args.fresh_per_case_json.strip() else None
+        fresh_pc_sha = compute_per_case_sha256(fresh_pc_raw)
+
+        # Collect every active override flag so all governance overrides are cryptographically audited in rsi_ledger.jsonl
+        overrides_used: list[str] = []
+        for flag_name, flag_val in (
+            ("allow_derived_quality", args.allow_derived_quality),
+            ("allow_quality_reanchor", args.allow_quality_reanchor),
+            ("allow_stepping_stone", args.allow_stepping_stone),
+            ("enforce_alignment_tradeoff", args.enforce_alignment_tradeoff),
+            ("fresh_seed_confirmed", args.fresh_seed_confirmed),
+            ("keep_dirty_on_reject", args.keep_dirty_on_reject),
+            ("override_anchors", args.override_anchors),
+            ("override_falsified", args.override_falsified),
+        ):
+            if flag_val:
+                overrides_used.append(flag_name)
+
+        # Holdout reuse budget & exact Šidák family-wise error control: alpha_eff = 1 - (1 - alpha_0)^(1 / k)
         holdout_evals = int(crowns.get("holdout_evals_since_reanchor", 0))
         max_holdout_evals = int(args.max_holdout_evals or crowns.get("max_holdout_evals", 10))
         if args.fresh_seed_confirmed:
             holdout_evals = 0
         elif cand_pc_raw is not None and requested_status != "INFRA_SKIP":
             holdout_evals += 1
-        eff_max_perm_p = max(0.05, float(args.max_perm_pvalue) / math.sqrt(max(1, holdout_evals)))
+        alpha0 = min(0.99, max(1e-4, float(args.max_perm_pvalue)))
+        eff_max_perm_p = max(1e-4, 1.0 - ((1.0 - alpha0) ** (1.0 / max(1, holdout_evals))))
 
         beats_head = False
 
@@ -1884,7 +2013,8 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             if parent_id in dgm["nodes"]:
                 dgm["nodes"][parent_id]["children_count"] = int(dgm["nodes"][parent_id].get("children_count", 0)) + 1
 
-            per_case_ok = True
+            gate_passed = True
+            budget_exceeded = False
             if cand_pc_raw is not None and ref_pc_raw is not None:
                 per_case_verdict = evaluate_per_case_gate(
                     ref_pc_raw, cand_pc_raw, direction=direction, eval_mode=eval_mode,
@@ -1894,41 +2024,44 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 for w in per_case_verdict.get("warnings", []):
                     print(f"  [WARN] {w}", file=sys.stderr)
                 crowns["fragile_cases_for_drs"] = per_case_verdict["fragile_cases_for_drs"]
-                per_case_ok = per_case_verdict["passed"]
-                if (
-                    per_case_ok
-                    and per_case_verdict["eval_mode"] == "stochastic"
-                    and holdout_evals > max_holdout_evals
-                    and not args.fresh_seed_confirmed
-                ):
-                    per_case_ok = False
-                    w_msg = (
-                        f"HOLDOUT_REUSE_BUDGET_EXCEEDED ({holdout_evals} > {max_holdout_evals}): "
-                        f"run fresh confirmation seeds and pass --fresh-seed-confirmed to promote HEAD."
-                    )
-                    print(f"  [WARN] {w_msg}", file=sys.stderr)
-                    reason_notes.append(w_msg)
-                if not per_case_ok and effective_status == "PASS":
+                gate_passed = bool(per_case_verdict["passed"])
+                if not gate_passed and effective_status == "PASS":
                     reg_ids = [r["case_id"] for r in per_case_verdict["regressed_cases"][:5]]
                     if (
-                        (args.allow_stepping_stone or holdout_evals > max_holdout_evals)
+                        args.allow_stepping_stone
                         and not per_case_verdict.get("anchor_failures")
                         and head_q is not None
-                        and (_within_dgm_leeway(args.quality, float(head_q), leeway, direction) or _is_better_quality(args.quality, float(head_q), direction))
+                        and _within_dgm_leeway(args.quality, float(head_q), leeway, direction)
                     ):
                         effective_status = "STEPPING_STONE"
                         reason_notes.append(
-                            f"Downgraded PASS->STEPPING_STONE ({per_case_verdict['eval_mode']} gate / holdout reuse check on {reg_ids})"
+                            f"Downgraded PASS->STEPPING_STONE ({per_case_verdict['eval_mode']} gate failed on {reg_ids} within leeway)"
                         )
                     else:
                         effective_status = "REJECT"
                         reason_notes.append(
                             f"Auto-REJECT by {per_case_verdict['eval_mode']} per-case gate: regressed {reg_ids}"
                         )
+                elif (
+                    gate_passed
+                    and per_case_verdict["eval_mode"] == "stochastic"
+                    and holdout_evals > max_holdout_evals
+                    and not args.fresh_seed_confirmed
+                ):
+                    budget_exceeded = True
+                    w_msg = (
+                        f"HOLDOUT_REUSE_BUDGET_EXCEEDED ({holdout_evals} > {max_holdout_evals}): "
+                        f"gate passed, downgraded PASS->STEPPING_STONE pending --fresh-seed-confirmed with fresh evidence."
+                    )
+                    print(f"  [WARN] {w_msg}", file=sys.stderr)
+                    reason_notes.append(w_msg)
+                    if effective_status == "PASS":
+                        effective_status = "STEPPING_STONE"
 
             if effective_status == "PASS":
                 beats_head = (
-                    per_case_ok
+                    gate_passed
+                    and not budget_exceeded
                     and (
                         head_q is None
                         or _is_better_quality(args.quality, float(head_q), direction)
@@ -1948,7 +2081,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                         )
                     ) or (head_q is not None and _within_dgm_leeway(args.quality, float(head_q), leeway, direction))
                     faster_than_head = head_s is not None and args.speed_s < float(head_s)
-                    if per_case_ok and meets_floor and faster_than_head:
+                    if gate_passed and meets_floor and faster_than_head:
                         effective_status = "PARETO_PASS"
                         reason_notes.append("Classified as PARETO_PASS (faster trade-off within floor/leeway)")
                     elif (
@@ -1974,6 +2107,35 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         crowns["holdout_evals_since_reanchor"] = holdout_evals
         crowns["max_holdout_evals"] = max_holdout_evals
 
+        stored_pc_raw = (
+            (cand_pc_raw if cand_pc_raw is not None else ref_pc_raw)
+            if effective_status in ("PASS", "ADJUDICATED_PASS", "PARETO_PASS", "STEPPING_STONE")
+            else cand_pc_raw
+        )
+        entry_pc_sha = compute_per_case_sha256(stored_pc_raw)
+
+        # Preserve rejected candidate snapshot BEFORE lite rollback so falsified experiments remain reproducible!
+        rejected_snap_str: str | None = None
+        if effective_status == "REJECT" and snap_src.is_dir():
+            rej_dst = work_root / "archive" / "_rejected" / f"seq{seq:04d}_{args.candidate}" / "code"
+            parent_snap = Path(manifest.get("active_parent_dir", manifest["base_source"]))
+            copy_clean_tree(snap_src, rej_dst, include_weights=inc_w, hardlink_immutable=False, make_writable=True)
+            if parent_snap.is_dir():
+                for f in iter_clean_files(rej_dst, include_weights=inc_w):
+                    rel = f.relative_to(rej_dst)
+                    pf = parent_snap / rel
+                    if pf.is_file() and f.stat().st_size == pf.stat().st_size:
+                        if hashlib.sha256(f.read_bytes()).digest() == hashlib.sha256(pf.read_bytes()).digest():
+                            tmp_lnk = f.with_name(f".{f.name}.lnk.{os.getpid()}")
+                            try:
+                                os.link(pf, tmp_lnk)
+                                os.replace(tmp_lnk, f)
+                            except OSError:
+                                if tmp_lnk.exists():
+                                    tmp_lnk.unlink()
+            seal_archive_readonly(rej_dst, include_weights=inc_w)
+            rejected_snap_str = str(rej_dst)
+
         final_reason = " | ".join(reason_notes)
         entry: dict[str, Any] = {
             "seq": seq,
@@ -1983,12 +2145,18 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             "requested_status": requested_status,
             "status": effective_status,
             "advanced_head": bool(beats_head),
+            "overrides_used": overrides_used,
+            "derived_quality_formula": args.derived_quality_formula.strip() or None,
+            "fresh_seed_evidence": args.fresh_seed_evidence.strip() or None,
+            "fresh_per_case_sha256": fresh_pc_sha,
             "adjudicator": args.adjudicator if effective_status == "ADJUDICATED_PASS" else None,
             "adjudication_evidence": args.adjudication_evidence if effective_status == "ADJUDICATED_PASS" else None,
             "quality": args.quality,
             "speed_s": args.speed_s,
             "code_file_count": cand_file_cnt,
             "code_sha256": cand_code_sha,
+            "per_case_sha256": entry_pc_sha,
+            "rejected_snapshot_dir": rejected_snap_str,
             "axes": axes,
             "eval_mode": per_case_verdict["eval_mode"] if per_case_verdict else eval_mode,
             "per_case_regressed": per_case_verdict["regressed_count"] if per_case_verdict else 0,
@@ -2060,7 +2228,6 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             else:
                 node_role = "STEPPING_STONE"
 
-            stored_pc_raw = cand_pc_raw if cand_pc_raw is not None else ref_pc_raw
             dgm["nodes"][args.candidate] = {
                 "node_id": args.candidate,
                 "parent_id": parent_id,
@@ -2071,6 +2238,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 "speed_s": args.speed_s,
                 "code_file_count": cand_file_cnt,
                 "code_sha256": cand_code_sha,
+                "per_case_sha256": entry_pc_sha,
                 "children_count": 0,
                 "snapshot_dir": str(snap_dst),
                 "per_case_raw": stored_pc_raw,
@@ -2352,14 +2520,23 @@ def cmd_distill_lesson(args: argparse.Namespace) -> int:
             except RuntimeError as exc:
                 print(f"[ERROR] {exc}", file=sys.stderr)
                 return 2
+            valid_statuses = (
+                ("PASS", "ADJUDICATED_PASS", "PARETO_PASS", "GENESIS")
+                if args.kind == "positive"
+                else ("REJECT",)
+            )
             if resolved_seq is not None:
                 if resolved_seq < 0 or resolved_seq >= cnt:
                     print(f"[ERROR] --ledger-seq {resolved_seq} out of range [0, {cnt - 1}]", file=sys.stderr)
                     return 2
+                # Only inherit axes when caller EXPLICITLY specified --ledger-seq AND status matches kind!
+                if not axes and entries[resolved_seq].get("status") in valid_statuses:
+                    axes = list(entries[resolved_seq].get("axes") or [])
             else:
-                resolved_seq = cnt - 1
-                if not axes and entries[resolved_seq].get("axes"):
-                    axes = list(entries[resolved_seq]["axes"])
+                for rev_e in reversed(entries):
+                    if rev_e.get("status") in valid_statuses:
+                        resolved_seq = int(rev_e["seq"])
+                        break
 
         cur_gen = 0
         if dgm_path.is_file():
@@ -2482,7 +2659,14 @@ def cmd_distill_lesson(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Dual-Swarm & RSI v1.4 governance, objective-alignment & statistical ratchet CLI")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {SKILL_BUILD_VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_ht = sub.add_parser("hash-tree", help="Compute canonical directory/file SHA-256 for --expected-code-sha256")
+    p_ht.add_argument("--path", required=True)
+    p_ht.add_argument("--include-weights", action="store_true")
+    p_ht.add_argument("--json", action="store_true")
+    p_ht.set_defaults(func=cmd_hash_tree)
 
     p_init = sub.add_parser("init", help="Initialize workspace (defaults to lite path on 1 lane)")
     p_init.add_argument("--work-root", required=True)
@@ -2603,12 +2787,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_lr.add_argument("--min-effective-pairs", type=int, default=3)
     p_lr.add_argument("--max-perm-pvalue", type=float, default=0.25)
     p_lr.add_argument("--max-holdout-evals", type=int, default=0, help="Override holdout reuse cap before fresh-seed confirm")
-    p_lr.add_argument("--fresh-seed-confirmed", action="store_true", help="Reset holdout reuse counter after fresh-seed validation")
+    p_lr.add_argument("--fresh-seed-confirmed", action="store_true", help="Reset holdout reuse counter (requires --fresh-seed-evidence or --fresh-per-case-json)")
+    p_lr.add_argument("--fresh-seed-evidence", default="", help="Required (>=12 chars) fresh-seed validation evidence")
+    p_lr.add_argument("--fresh-per-case-json", default="", help="Optional fresh-seed per-case JSON artifact")
     p_lr.add_argument("--require-alignment", action="store_true")
     p_lr.add_argument("--enforce-alignment-tradeoff", action="store_true")
     p_lr.add_argument("--expected-code-sha256", default="", help="Optional evaluation-time directory SHA-256 to prevent TOCTOU")
     p_lr.add_argument("--score-consistency-tol", type=float, default=0.05)
     p_lr.add_argument("--allow-derived-quality", action="store_true")
+    p_lr.add_argument("--derived-quality-formula", default="", help="Required formula description when --allow-derived-quality is set")
     p_lr.add_argument("--override-falsified", action="store_true")
     p_lr.add_argument("--reset-on-reject", action="store_true")
     p_lr.add_argument("--keep-dirty-on-reject", action="store_true")

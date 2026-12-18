@@ -60,6 +60,17 @@ class DualSwarmV14TestSuite(unittest.TestCase):
     def test_01_bundle_installer_verification(self) -> None:
         p = run_py(INSTALL, "--verify-only", expect=0)
         self.assertIn("VERIFY v1.4 [PASS]", p.stdout)
+        # Ensure prompts and agent specs stay in parity with forensic primitives (Finding #9)
+        for rel_doc in (
+            "dual-swarm-rsi/SKILL.md",
+            "dual-swarm-rsi/references/subagent-prompts.md",
+            "claude-code-extras/agents/dual-swarm-verifier.md",
+            "claude-code-extras/commands/dual-swarm-rsi.md",
+        ):
+            txt = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
+            self.assertIn("hash-tree", txt, rel_doc)
+            self.assertIn("verify-ledger", txt, rel_doc)
+            self.assertIn("--expected-code-sha256", txt, rel_doc)
 
     def test_02_lite_reject_auto_rollback_and_code_digest_binding(self) -> None:
         """Covers P0 #1 (code_sha256, TOCTOU, score-vs-per_case check) & P0 #2 (lite REJECT rollback)."""
@@ -254,17 +265,44 @@ class DualSwarmV14TestSuite(unittest.TestCase):
             expect=2,
         )
 
-        # Holdout reuse budget overflow downgrades unconfirmed stochastic PASS after max_holdout_evals=2!
-        for idx in (1, 2, 3):
+        # Holdout reuse budget (Findings #2 & #11):
+        # (a) A regressing candidate MUST stay REJECT even after holdout_evals > max_holdout_evals!
+        w_reg = self.tmp / "w_reg_budget"
+        b_det = self._write_json("b_det.json", {"a": 1.0, "b": 1.0})
+        c_reg = self._write_json("c_reg.json", {"a": 1.5, "b": 0.9})
+        run_py(
+            BOOT, "init", "--work-root", w_reg, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "2.0", "--base-speed-s", "1.0", "--max-holdout-evals", "1",
+            "--baseline-per-case-json", b_det, "--lane", "m=bot.py",
+        )
+        for idx in (1, 2):
+            (w_reg / "lanes" / "m" / "code" / "bot.py").write_text(f"CAP = {idx}\n", encoding="utf-8")
+            run_py(
+                BOOT, "ledger-record", "--work-root", w_reg, "--candidate", f"reg_{idx}",
+                "--status", "PASS", "--quality", "2.4", "--speed-s", "1.0",
+                "--per-case-json", c_reg, "--reason", "regressed on b",
+                expect=0,
+            )
+        reg_statuses = [json.loads(ln)["status"] for ln in (w_reg / "rsi_ledger.jsonl").read_text().splitlines()]
+        self.assertEqual(reg_statuses[1:], ["REJECT", "REJECT"])
+
+        # (b) Genuinely stronger stochastic candidates promote within budget (1, 2) and downgrade to STEPPING_STONE at 3 (>2)!
+        step_pcs = [
+            self._write_json("step1.json", {"D1": 0.5, "D3": 0.5, "iron": [1.0, 0.5, 0.5], "them": [0.5, 0.0, 0.0]}),  # sum=3.5
+            self._write_json("step2.json", {"D1": 0.5, "D3": 0.5, "iron": [1.0, 1.0, 1.0], "them": [0.5, 0.5, 0.0]}),  # sum=5.0
+            self._write_json("step3.json", {"D1": 1.0, "D3": 1.0, "iron": [1.0, 1.0, 1.0], "them": [1.0, 1.0, 0.5]}),  # sum=7.5
+        ]
+        step_qs = ["3.5", "5.0", "7.5"]
+        for idx, (spc, sq) in enumerate(zip(step_pcs, step_qs), 1):
             (w / "lanes" / "m" / "code" / "bot.py").write_text(f"CAP = {idx}\n", encoding="utf-8")
             run_py(
                 BOOT, "ledger-record", "--work-root", w, "--candidate", f"cand_{idx}",
-                "--status", "PASS", "--quality", "3.5", "--speed-s", str(10.0 - 0.1 * idx),
-                "--per-case-json", ra_c, "--axes", "infantry_reserve", "--reason", "stochastic test",
+                "--status", "PASS", "--quality", sq, "--speed-s", str(10.0 - 0.1 * idx),
+                "--per-case-json", spc, "--axes", "infantry_reserve", "--reason", "genuine stochastic win",
                 expect=0,
             )
         statuses = [json.loads(ln)["status"] for ln in (w / "rsi_ledger.jsonl").read_text().splitlines()]
-        self.assertEqual(statuses[-1], "STEPPING_STONE")
+        self.assertEqual(statuses[1:], ["PASS", "PASS", "STEPPING_STONE"])
         run_py(BOOT, "verify-ledger", "--work-root", w, expect=0)
 
     def test_05_swarm16_and_map_elites_multiseed_parity(self) -> None:
@@ -304,6 +342,194 @@ class DualSwarmV14TestSuite(unittest.TestCase):
         vevo = read_json(out_evo)
         self.assertGreater(vevo["max_quality_crown"]["quality"], 1.0)
         self.assertEqual(vevo["quarantined_axes"], [])
+
+    def test_06_dgm_baseline_and_prediction_tamper_detection(self) -> None:
+        """Covers Finding #1 (Probe C): tampering dgm_archive.json per_case_raw/quality or prediction_ledger.json MUST fail verify-ledger & ledger-record!"""
+        src = self.tmp / "src6"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        bpc = self._write_json("b6.json", {"a": 1.0, "b": 1.0})
+        w = self.tmp / "w6"
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "2.0", "--base-speed-s", "1.0",
+            "--baseline-per-case-json", bpc, "--lane", "m=a.py",
+        )
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=0)
+
+        # Out-of-band tamper of HEAD per_case_raw & quality in dgm_archive.json
+        dgm_p = w / "dgm_archive.json"
+        orig_dgm_txt = dgm_p.read_text(encoding="utf-8")
+        d = json.loads(orig_dgm_txt)
+        d["nodes"]["h0"]["per_case_raw"] = {"a": [0.0], "b": [0.0]}
+        d["nodes"]["h0"]["quality"] = 0.0
+        dgm_p.write_text(json.dumps(d), encoding="utf-8")
+
+        # Both verify-ledger AND ledger-record MUST detect baseline tampering (exit 2)!
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=2)
+        worse = self._write_json("worse6.json", {"a": 0.5, "b": 0.5})
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = -1\n", encoding="utf-8")
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_exploit",
+            "--status", "PASS", "--quality", "1.0", "--speed-s", "1.0",
+            "--per-case-json", worse, "--reason", "exploit tampered baseline",
+            expect=2,
+        )
+
+        # Restore DGM and test prediction_ledger.json out-of-band tamper detection
+        dgm_p.write_text(orig_dgm_txt, encoding="utf-8")
+        run_py(BOOT, "predict-external", "--work-root", w, "--candidate", "c1", "--low", "75", "--high", "85", "--basis", "b", expect=0)
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=0)
+        pl_p = w / "prediction_ledger.json"
+        pl = read_json(pl_p)
+        pl["predictions"][0]["low"] = 50.0
+        pl_p.write_text(json.dumps(pl), encoding="utf-8")
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=2)
+
+    def test_07_overrides_audit_trail_and_fresh_seed_evidence_gate(self) -> None:
+        """Covers Finding #3 (Probe A): overrides require explicit evidence/formula and are recorded in overrides_used."""
+        src = self.tmp / "src7"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        w = self.tmp / "w7"
+        pc = self._write_json("pc7.json", {"a": 1.0, "b": 1.0})
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "1.0", "--base-speed-s", "1.0", "--lane", "m=a.py",
+        )
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = 1\n", encoding="utf-8")
+
+        # Bare --allow-derived-quality without --derived-quality-formula MUST fail (exit 2)
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_bare_dq",
+            "--status", "PASS", "--quality", "50.0", "--speed-s", "0.9",
+            "--per-case-json", pc, "--allow-derived-quality", "--reason", "r",
+            expect=2,
+        )
+        # Bare --fresh-seed-confirmed without --fresh-seed-evidence / --fresh-per-case-json MUST fail (exit 2)
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_bare_fs",
+            "--status", "PASS", "--quality", "2.0", "--speed-s", "0.9",
+            "--per-case-json", pc, "--fresh-seed-confirmed", "--reason", "r",
+            expect=2,
+        )
+
+        # With explicit --derived-quality-formula and --fresh-seed-evidence, overrides_used is recorded in ledger!
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_audited",
+            "--status", "PASS", "--quality", "50.0", "--speed-s", "0.9",
+            "--per-case-json", pc, "--allow-derived-quality",
+            "--derived-quality-formula", "25 * sum(per_case)",
+            "--fresh-seed-confirmed", "--fresh-seed-evidence", "Verified on 8 fresh seeds in eval-dev2.json",
+            "--reason", "audited composite",
+            expect=0,
+        )
+        entry = json.loads((w / "rsi_ledger.jsonl").read_text().splitlines()[-1])
+        self.assertIn("allow_derived_quality", entry["overrides_used"])
+        self.assertIn("fresh_seed_confirmed", entry["overrides_used"])
+        self.assertEqual(entry["derived_quality_formula"], "25 * sum(per_case)")
+
+    def test_08_rejected_code_archive_preservation_and_hash_tree_cli(self) -> None:
+        """Covers Finding #4 (Probe D) & Finding #6 (hash-tree subcommand + swarm16 target_code_sha256)."""
+        src = self.tmp / "src8"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        w = self.tmp / "w8"
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "2.0", "--base-speed-s", "1.0", "--lane", "m=a.py",
+        )
+        lane_dir = w / "lanes" / "m" / "code"
+        (lane_dir / "a.py").write_text("v = 'experimental_hypothesis_42'\n", encoding="utf-8")
+
+        # hash-tree CLI outputs exact canonical directory SHA-256 matching swarm16 target_code_sha256
+        p_ht = run_py(BOOT, "hash-tree", "--path", lane_dir, expect=0)
+        cli_sha = p_ht.stdout.strip()
+        self.assertEqual(len(cli_sha), 64)
+
+        out16 = self.tmp / "s16_sha.json"
+        run_py(SWARM16, "--target", lane_dir, "--slices", "S01", "--out", out16, expect=0)
+        self.assertEqual(read_json(out16)["target_code_sha256"], cli_sha)
+
+        # Record REJECT with --expected-code-sha256: lane rolls back to v=0 AND rejected code is archived & verified!
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_rej",
+            "--status", "PASS", "--quality", "1.0", "--speed-s", "1.0",
+            "--expected-code-sha256", cli_sha, "--reason", "hypothesis falsified",
+            expect=0,
+        )
+        entry = json.loads((w / "rsi_ledger.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(entry["status"], "REJECT")
+        self.assertEqual(entry["code_sha256"], cli_sha)
+        self.assertEqual((lane_dir / "a.py").read_text(encoding="utf-8"), "v = 0\n")
+
+        rej_snap = Path(entry["rejected_snapshot_dir"])
+        self.assertTrue((rej_snap / "a.py").is_file())
+        self.assertIn("experimental_hypothesis_42", (rej_snap / "a.py").read_text(encoding="utf-8"))
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=0)
+
+    def test_09_distill_lesson_no_implicit_pass_axis_poisoning(self) -> None:
+        """Covers Finding #5 (Probe F): falsified lesson without --axes MUST NOT inherit axes from a PASS entry!"""
+        src = self.tmp / "src9"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        w = self.tmp / "w9"
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "2.0", "--base-speed-s", "1.0", "--lane", "m=a.py",
+        )
+        pc1 = self._write_json("pc9_1.json", {"a": 1.5, "b": 1.0})
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = 1\n", encoding="utf-8")
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "good1",
+            "--status", "PASS", "--quality", "2.5", "--speed-s", "1.0",
+            "--per-case-json", pc1, "--axes", "cache_warmup", "--reason", "real win",
+            expect=0,
+        )
+        # Distill an unrelated falsified lesson WITHOUT --axes
+        run_py(
+            BOOT, "distill-lesson", "--work-root", w, "--kind", "falsified",
+            "--id", "unrelated-bad-idea", "--when", "x", "--contrast", "y",
+            "--rule", "do not do bad idea", "--holdout-gain", "-0.2",
+            expect=0,
+        )
+        fm = read_json(w / "evoskill_lessons.json")["falsified_mechanisms"][0]
+        self.assertEqual(fm["axes"], [])
+
+        # Subsequent candidate continuing winning axis 'cache_warmup' MUST NOT be blocked!
+        pc2 = self._write_json("pc9_2.json", {"a": 1.6, "b": 1.0})
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = 2\n", encoding="utf-8")
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "good2",
+            "--status", "PASS", "--quality", "2.6", "--speed-s", "1.0",
+            "--per-case-json", pc2, "--axes", "cache_warmup", "--reason", "extend win",
+            expect=0,
+        )
+
+    def test_10_small_magnitude_prediction_scale_and_build_version(self) -> None:
+        """Covers Finding #7 (Probe G: loss ~1e-3 scale) & Finding #10 (--version build fingerprint)."""
+        src = self.tmp / "src10"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        w = self.tmp / "w10"
+        run_py(BOOT, "init", "--work-root", w, "--base-dir", src, "--lane", "m=a.py", "--direction", "minimize")
+
+        # 60%-wide interval [0.0010, 0.0016] on a 1e-3 loss metric MUST succeed (exit 0), while tiny [0.00100, 0.00101] fails (exit 2)!
+        run_py(
+            BOOT, "predict-external", "--work-root", w, "--candidate", "loss_ok",
+            "--low", "0.0010", "--high", "0.0016", "--unobservable-factors", "test_shift", "--basis", "val loss",
+            expect=0,
+        )
+        run_py(
+            BOOT, "predict-external", "--work-root", w, "--candidate", "loss_too_tight",
+            "--low", "0.00100", "--high", "0.00101", "--unobservable-factors", "test_shift", "--basis", "overconfident",
+            expect=2,
+        )
+
+        # All 3 core scripts expose --version with v1.4.0 build revision identifier
+        for sc in (BOOT, SWARM16, EVO):
+            pv = run_py(sc, "--version", expect=0)
+            self.assertIn("1.4.0+", pv.stdout)
 
 
 if __name__ == "__main__":

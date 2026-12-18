@@ -31,6 +31,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+SKILL_BUILD_VERSION = "1.4.0+20261218.r2"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bootstrap_dual_swarm import compute_path_sha256  # noqa: E402
 
 SECRET_PATTERNS = (
     re.compile(r"\b" + "sk" + r"-[A-Za-z0-9_\-]{20,}\b"),
@@ -387,6 +391,7 @@ def extract_coaching_artifacts(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="16-Slice Parallel Red-Team Verifier v1.4")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {SKILL_BUILD_VERSION}")
     ap.add_argument("--target", required=True, help="Candidate code directory to verify (read-only)")
     ap.add_argument("--project-root", default=".", help="Project root directory")
     ap.add_argument("--slices-config", default="", help="Declarative JSON mapping slice_id -> command/thresholds")
@@ -410,6 +415,7 @@ def main() -> int:
     if not target.is_dir():
         print(f"[ERROR] --target directory not found: {target}", file=sys.stderr)
         return 2
+    target_file_count, target_code_sha256 = compute_path_sha256(target, include_weights=False)
 
     slices_cfg: dict[str, dict[str, Any]] = {}
     if args.slices_config:
@@ -461,8 +467,11 @@ def main() -> int:
 
     verdict = {
         "schema_version": "dual-swarm-16slice-v1.4",
+        "build_version": SKILL_BUILD_VERSION,
         "timestamp_utc": utc_now(),
         "target": str(target),
+        "target_file_count": target_file_count,
+        "target_code_sha256": target_code_sha256,
         "mode": args.mode,
         "tier": args.tier,
         "direction": args.direction,

@@ -1,16 +1,16 @@
-# `dual-swarm-rsi` Portable Multi-Harness Skill Bundle (v1.4.0)
+# `dual-swarm-rsi` Portable Multi-Harness Skill Bundle (v1.4.0 · build `1.4.0+20261218.r2`)
 
-工业级通用 **目标对齐 + 统计显著性门禁 + 防坍缩自动 RSI 寻优 + 双蜂群棘轮** 技能包（**v1.4.0 实战复盘进化版**）。
+工业级通用 **目标对齐 + 统计显著性门禁 + 防坍缩自动 RSI 寻优 + 双蜂群棘轮** 技能包（**v1.4.0 取证加固版**）。
 零第三方依赖（仅需 Python 3.10+ 标准库），原生兼容 **DeepSeek Harness (`DSH`)**、**OpenAI Codex CLI (`codex`)**、**Claude Code (`claude`)** 与 **Google Antigravity (`AGY`)**。
 
-## v1.4.0 六大核心进化（源自 B05 与 RA Arena 真实实战复盘）
+## v1.4.0 六大核心进化与全链路完整性护栏
 
-1. **目标对齐与外部转化率熔断闸门（`align-objective` & `probe-transfer`）**：开工前强制量化真实评分公式中各维度的剩余分值杠杆，自动标记 `<5%` 份额的 **`LOW_LEVERAGE_TRAP`（低杠杆陷阱，严禁牺牲速度去换饱和质量分）** 与不可本地观测的主导轴（强制规划早期线上 A/B 探针）；当 `probe-transfer` 发现本地正增益对应外部零/负增益时，立即触发 `REALIGN_OBJECTIVE` 熔断。
-2. **随机/噪声环境的配对统计显著性门禁（`--eval-mode deterministic|stochastic|auto`）**：针对多局博弈、RL/RTS 对战与随机种子评测，支持等长多种子数组与 `case@seed` 配对输入（`swarm16` 与 `evolve_map_elites` 全链路贯通），内置 **分层配对 Bootstrap 置信区间 + 精确配对符号翻转置换检验（`p_perm <= 0.25`）+ 最小有效非平局样本数门槛（`>= 3`）+ `>=2` 种子家族全败拦截 + 留出集重用预算控制**，同时继续对未改路径（`--anchor-cases`）执行 `1e-6` 确定性锚点锁死。
-3. **负面证伪知识一等公民持久化与碰撞硬拦截 + 正面经验严格 `> 0` 门槛（`distill-lesson --kind positive|falsified`）**：正面规则门槛收紧为 `holdout_gain > 0` 并绑定 `--ledger-seq` 溯源；被证伪的失败机制（`--kind falsified --axes ...`）永久写入 `.agents/dual-swarm-lessons.md` 的 **Section B**，并在 `ledger-record` 与 `evolve_map_elites.py` 中对撞车参数轴执行程序化硬拦截。
-4. **带锚点/质量底线护栏的治理裁定（`--status ADJUDICATED_PASS`）**：要求显式记录 `--adjudicator` 与实质性 `--adjudication-evidence`（`>=16` 字符），默认严禁绕过锚点回退或大幅质量坍缩，在不涂改历史门禁记录的前提下完成 `HEAD` 晋升与基线自动重锚。
-5. **只追加防篡改与量纲自适应预测校准账本（`predict-external` & `reconcile-external`）**：已对账记录永久只读不可覆写；最小区间宽度按指标量纲自适应（`5%` 相对尺度，同时兼容 `[0, 1]` 胜率/精度与 `0..100+` 榜单分）；历史覆盖率 `<50%`、存在乐观偏差或校准锚点 `<2` 个时**硬性禁止输出点预测**。
-6. **密码学代码绑定、单路 `REJECT` 自动回滚与 `verify-ledger` 全链路取证（`--profile auto|lite|full`）**：每条账本绑定候选源码树 `code_sha256`（支持 `--expected-code-sha256` 防评测后偷改代码）并交叉校验 `--quality` 与 `--per-case-json` 一致性；归档快照封存为只读（`0o444`）；`lite` 单泳道在 `REJECT` 后自动回滚脏改动至父版本；效用熔断全面采用无量纲相对增益；自带 `verify-ledger` 命令与 `tests/` 回归测试套件 + GitHub Actions CI。
+1. **目标对齐与外部转化率熔断闸门（`align-objective` & `probe-transfer`）**：开工前强制量化真实评分公式中各维度的剩余分值杠杆（支持 `current=...,ceiling=...` 自动推导 headroom），自动标记 `<5%` 份额的 **`LOW_LEVERAGE_TRAP`** 与不可本地观测的主导轴（规划早期线上 A/B 探针）；当 `probe-transfer` 发现本地正增益对应外部零/负增益时触发 `REALIGN_OBJECTIVE` 熔断，重对齐后自动解封恢复。
+2. **随机/噪声环境的配对统计显著性门禁（`--eval-mode deterministic|stochastic|auto`）**：支持等长多种子数组与 `case@seed` 配对输入（`swarm16` 聚合与 `evolve_map_elites` 配对非回退小门禁同步兼容），内置 **分层配对 Bootstrap 置信区间 + 精确配对符号翻转置换检验（`p_perm <= alpha_eff`）+ 最小有效非平局样本数门槛（`>= 3`）+ `>=2` 种子家族全败拦截 + 留出集重用预算控制（精确 Šidák 校正 $\alpha_{\text{eff}} = 1 - (1 - \alpha_0)^{1/k}$，仅对通过门禁的超预算候选降级 `STEPPING_STONE`，失败候选严格维持 `REJECT`）**，并对 `--anchor-cases` 执行 `1e-6` 确定性锁死。
+3. **负面证伪知识持久化与精确碰撞拦截 + 正面经验严格 `> 0` 门槛（`distill-lesson --kind positive|falsified`）**：正面规则强制 `holdout_gain > 0`；反例记忆（`--kind falsified`）绝不隐式污染前序 `PASS` 机制轴，永久写入 `.agents/dual-swarm-lessons.md` Section B 并在 `ledger-record` / `evolve_map_elites.py` 中对显式已证伪 `--axes` 执行程序化拦截。
+4. **带锚点/质量底线护栏与全量留痕的治理裁定（`ADJUDICATED_PASS` & `overrides_used`）**：`ADJUDICATED_PASS` 要求 `--adjudicator` 与 `>=16` 字符实质性证据并默认拦截锚点回退与质量坍缩；所有 override 开关强制校验凭证公式/新种子证据，并全量记入哈希链账本 `overrides_used` 字段。
+5. **防篡改与全量纲自适应预测校准账本（`predict-external` & `reconcile-external`）**：已对账记录只读不可覆写且整表受 `integrity_sha256` 校验保护；最小区间宽度按真实指标量级 $\max(|\text{low}|, |\text{high}|)$ 的 `5%` 自适应（跨 `10^-4` loss、`[0, 1]` 胜率与 `0..100+` 榜单分通用）；覆盖率 `<50%`、存在乐观偏差或校准锚点 `<2` 个时硬禁点预测。
+6. **密码学基线/代码双绑定、被拒代码留档与 `verify-ledger` 全链路取证（`hash-tree` & `verify-ledger`）**：提供 `hash-tree` 子命令在评测时刻锁定 `--expected-code-sha256`（`swarm16` 同步输出 `target_code_sha256`）；账本同时哈希绑定 `code_sha256` 与基线 `per_case_sha256`；`lite` 单泳道在 `REJECT` 回滚前自动将被拒源码只读归档至 `archive/_rejected/`；`verify-ledger` 一键核验全链哈希、归档快照、`dgm_archive.json` 基线分数/逐例向量及预测账本完整性。
 
 ## 一键安装 / 升级 / 卸载
 

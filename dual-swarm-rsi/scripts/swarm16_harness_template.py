@@ -333,6 +333,7 @@ def extract_coaching_artifacts(
     infra_suspects = []
     slowest_slices = sorted(((r["wall_s"], sid) for sid, r in ordered_slices.items()), reverse=True)[:5]
     per_case_merged: dict[str, float] = {}
+    per_case_raw_merged: dict[str, list[float]] = {}
 
     for sid, r in ordered_slices.items():
         if r["status"] == "UNWIRED":
@@ -342,14 +343,25 @@ def extract_coaching_artifacts(
             if r["metrics"].get("infra_timeout"):
                 infra_suspects.append(sid)
         pc = r["metrics"].get("per_case")
+        if isinstance(pc, dict) and "per_case" in pc and isinstance(pc["per_case"], dict):
+            pc = pc["per_case"]
         if isinstance(pc, dict):
             for k, v in pc.items():
+                ks = str(k)
                 try:
-                    per_case_merged[str(k)] = float(v)
+                    if isinstance(v, (list, tuple)):
+                        vals = [float(x) for x in v]
+                        if vals:
+                            per_case_raw_merged[ks] = vals
+                            per_case_merged[ks] = sum(vals) / len(vals)
+                    else:
+                        fv = float(v)
+                        per_case_raw_merged[ks] = [fv]
+                        per_case_merged[ks] = fv
                 except (TypeError, ValueError):
                     pass
 
-    # Direction-aware worst-case sorting (Fixes Bug #4b: minimize picks highest loss/latency!)
+    # Direction-aware worst-case sorting (supports both scalar and multi-seed list per_case!)
     worst_cases = sorted(
         per_case_merged.items(),
         key=lambda kv: kv[1],
@@ -368,7 +380,8 @@ def extract_coaching_artifacts(
         ),
         "failed_slice_briefs": failed_briefs,
         "slowest_slices": [{"slice_id": sid, "wall_s": w} for w, sid in slowest_slices],
-        "worst_or_fragile_cases": [{"case_id": k, "score": v} for k, v in worst_cases],
+        "worst_or_fragile_cases": [{"case_id": k, "score": round(v, 6)} for k, v in worst_cases],
+        "merged_per_case_raw": per_case_raw_merged,
     }
 
 

@@ -26,16 +26,16 @@ Run empirically grounded, anti-collapse, zero-regression optimization on algorit
    - When an `online_only` / `relative_rank` axis holds $\ge 25\%$ leverage, schedule early external A/B probes and log results via `probe-transfer`; if `local_delta > 0` yields `external_delta <= 0`, stop local hill-climbing (`REALIGN_OBJECTIVE`).
 2. **Match Gate Statistics to Evaluation Noise (`--eval-mode deterministic|stochastic|auto`)**:
    - Use `--eval-mode deterministic` (`tol=1e-6` per case) **only** for deterministic metrics.
-   - For noisy, multi-seed, or discrete `{0, 0.5, 1}` game/agent outcomes, use `--eval-mode stochastic` with multi-seed lists or `case@seed` keys (paired block-bootstrap CI + exact sign test) while keeping unchanged code paths locked via `--anchor-cases`.
-3. **Persist Falsified Mechanisms & Require Strict `> 0` Positive Gain (`distill-lesson`)**:
-   - Positive lessons (`--kind positive`) strictly require `holdout_gain > 0` (zero-gain tautologies are rejected).
-   - Every disproven hypothesis MUST be persisted via `distill-lesson --kind falsified` so future sessions never re-try proven dead ends.
-4. **First-Class Governance Adjudication (`--status ADJUDICATED_PASS`)**:
-   - When multi-seed domain evidence proves a single frozen holdout baseline point was a lucky outlier, promote via `--status ADJUDICATED_PASS --adjudicator ... --adjudication-evidence ...` (never disguise human adjudication as automated `PASS`).
-5. **Prediction Calibration Ledger (`predict-external` & `reconcile-external`)**:
-   - Never emit bare point-score predictions when unobservable external factors (opponent speeds, hidden gateways) exist or `<2` historical anchors are reconciled. Log interval bands via `predict-external` and reconcile actual outcomes via `reconcile-external`.
-6. **Physical Separation of Powers (`watchdog`)**:
-   - Explorers edit **only** allowlisted files/globs inside `<work_root>/lanes/<lane>/code`; Verifiers are **strictly read-only** (`PYTHONDONTWRITEBYTECODE=1`).
+   - For noisy, multi-seed, or discrete `{0, 0.5, 1}` game/agent outcomes, use `--eval-mode stochastic` with equal-length multi-seed lists or `case@seed` keys (**Stratified Paired Bootstrap CI** + **Exact Paired Sign-Flip Permutation `p`-value** `<= 0.25` + minimum non-tie pairs `>= 3` + `>=2`-seed family collapse block + holdout reuse budget tracking) while keeping unchanged code paths locked via `--anchor-cases`.
+3. **Persist & Programmatically Block Falsified Mechanisms (`distill-lesson`)**:
+   - Positive lessons (`--kind positive`) strictly require `holdout_gain > 0` and link back to `--ledger-seq`.
+   - Every disproven hypothesis MUST be persisted via `distill-lesson --kind falsified --axes <tags>`: `ledger-record` and `evolve_map_elites.py` programmatically block re-proposing falsified mechanism axes!
+4. **Guarded Governance Adjudication (`--status ADJUDICATED_PASS`)**:
+   - Requires `--adjudicator` and substantive `--adjudication-evidence` (`>=16` chars), and still blocks on deterministic `--anchor-cases` regressions or quality collapse outside leeway unless explicitly overridden.
+5. **Immutable Prediction Calibration Ledger (`predict-external` & `reconcile-external`)**:
+   - Scale-adaptive minimum interval width (`5%` of metric scale, compatible with `[0, 1]` and `0..100+` metrics); reconciled entries are **append-only / immutable**; bare `--point` estimates remain forbidden whenever unobservable factors exist, `<2` anchors are reconciled, or empirical interval coverage is `<50%`.
+6. **Cryptographic Code Binding, Auto-Rollback & Forensic Audit (`watchdog` & `verify-ledger`)**:
+   - Every ledger entry binds `code_sha256` (with optional `--expected-code-sha256` TOCTOU enforcement) and cross-checks `--quality` against `--per-case-json` aggregates; archived snapshots are sealed read-only (`0o444`); `lite` mode automatically rolls back rejected lane edits to the active parent; `verify-ledger` audits the entire hash chain, live archive digests, and DGM state parity.
 
 ## Progressive Complexity: Lite Default Path vs Full Swarm Path
 
@@ -43,7 +43,7 @@ Do **not** pay multi-agent ceremony when a single lane suffices:
 
 - **`Lite Path` (Default for 1-lane / 1–3h focused mechanism tuning — `init --lane "main=src/**"` sets `profile="lite"`)**:
   Run only **5 core commands**:
-  `init` → `align-objective` → edit lane + `watchdog` → `gate-replay` + `ledger-record` *(auto-snapshots the single lane without needing `fuse`!)* → `distill-lesson` (`positive` & `falsified`).
+  `init` → `align-objective` → edit lane + `watchdog` → `gate-replay` + `ledger-record` *(auto-snapshots on PASS, auto-rolls back dirty edits on REJECT, without needing `fuse`!)* → `distill-lesson` (`positive` & `falsified`) + `verify-ledger`.
 - **`Full Swarm Path` (Activated when $\ge 2$ disjoint modules, tunable parameter spaces, or container release gates exist)**:
   Add parallel Exploration Subagents + `fuse` + [evolve_map_elites.py](./scripts/evolve_map_elites.py) + [swarm16_harness_template.py](./scripts/swarm16_harness_template.py) (`--mode promote --tier cascade --workers 16`) + `S15/S16` container H2H.
 

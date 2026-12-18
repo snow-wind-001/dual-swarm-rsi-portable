@@ -208,6 +208,13 @@ def evaluate_one(
             cfg_path.unlink()
 
 
+def _case_scalar(val: Any) -> float:
+    if isinstance(val, (list, tuple)):
+        vals = [float(x) for x in val]
+        return sum(vals) / len(vals) if vals else 0.0
+    return float(val)
+
+
 def passes_per_case_minigate(
     seed_pc: dict[str, float] | None,
     cand_pc: dict[str, Any] | None,
@@ -219,7 +226,7 @@ def passes_per_case_minigate(
     for k, b_val in seed_pc.items():
         if k not in cand_pc:
             return False
-        c_val = float(cand_pc[k])
+        c_val = _case_scalar(cand_pc[k])
         gain = (c_val - float(b_val)) if direction == "maximize" else (float(b_val) - c_val)
         if gain < -abs(tol):
             return False
@@ -272,8 +279,16 @@ def main() -> int:
 
     quarantined: set[str] = set()
     if args.crowns_json and Path(args.crowns_json).is_file():
-        cdata = json.loads(Path(args.crowns_json).read_text(encoding="utf-8"))
+        cp = Path(args.crowns_json)
+        cdata = json.loads(cp.read_text(encoding="utf-8"))
         quarantined.update(cdata.get("quarantined_axes", []))
+        lp = cp.parent / "evoskill_lessons.json"
+        if lp.is_file():
+            ldata = json.loads(lp.read_text(encoding="utf-8"))
+            for fm in ldata.get("falsified_mechanisms", []):
+                for fax in fm.get("axes", []):
+                    if fax in space:
+                        quarantined.add(str(fax))
 
     seed_genome = seed_genome_from_space(space)
     seed_res = evaluate_one("gen0_seed", seed_genome, [], args.eval_cmd, cwd, args.timeout_s)
@@ -283,7 +298,7 @@ def main() -> int:
 
     q_ref = float(seed_res["quality"])
     s_ref = float(seed_res["speed_s"])
-    seed_pc = {str(k): float(v) for k, v in (seed_res.get("per_case") or {}).items()} or None
+    seed_pc = {str(k): _case_scalar(v) for k, v in (seed_res.get("per_case") or {}).items()} or None
 
     n_islands = max(1, args.islands)
     islands: list[dict[tuple[int, int], dict[str, Any]]] = [{} for _ in range(n_islands)]
@@ -350,10 +365,15 @@ def main() -> int:
                 for ax in res.get("axes", []):
                     axis_streaks[ax] = 0
             else:
-                for ax in res.get("axes", []):
-                    axis_streaks[ax] = axis_streaks.get(ax, 0) + 1
-                    if axis_streaks[ax] >= args.quarantine_streak:
-                        quarantined.add(ax)
+                # Only count toward axis quarantine if candidate actually regressed vs seed_res
+                # (failing to beat an already-strong cell champion is NOT an axis failure!).
+                if not _dominates(seed_res, res, args.direction):
+                    all_valid.append(res)
+                else:
+                    for ax in res.get("axes", []):
+                        axis_streaks[ax] = axis_streaks.get(ax, 0) + 1
+                        if axis_streaks[ax] >= args.quarantine_streak:
+                            quarantined.add(ax)
 
         # Ring island migration every 2 generations
         if n_islands > 1 and gen % 2 == 0:

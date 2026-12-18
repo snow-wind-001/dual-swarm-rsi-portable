@@ -191,16 +191,53 @@ def compute_file_digests(root: Path, *, include_weights: bool = False) -> dict[s
     }
 
 
+def _rmtree_force(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+        path.unlink()
+        return
+    for dp, dns, fns in os.walk(path, topdown=False):
+        for fn in fns:
+            fp = Path(dp) / fn
+            if not fp.is_symlink():
+                try:
+                    fp.chmod(0o600)
+                except OSError:
+                    pass
+        try:
+            Path(dp).chmod(0o700)
+        except OSError:
+            pass
+    shutil.rmtree(path)
+
+
+def seal_archive_readonly(root: Path, *, include_weights: bool = False) -> None:
+    """Seal archived snapshot files read-only (0o444/0o555) so hardlinks cannot be mutated in place."""
+    if not root.is_dir():
+        return
+    for f in iter_clean_files(root, include_weights=include_weights):
+        try:
+            f.chmod(f.stat().st_mode & ~0o222)
+        except OSError:
+            pass
+
+
 def copy_clean_tree(
     src: Path,
     dst: Path,
     *,
     include_weights: bool = False,
     hardlink_immutable: bool = False,
+    make_writable: bool = True,
 ) -> None:
     src = src.resolve()
     if dst.exists():
-        shutil.rmtree(dst)
+        _rmtree_force(dst)
     dst.mkdir(parents=True, exist_ok=True)
     for f in iter_clean_files(src, include_weights=include_weights):
         rel = f.relative_to(src)
@@ -213,6 +250,11 @@ def copy_clean_tree(
             except OSError:
                 pass
         shutil.copy2(f, target)
+        if make_writable:
+            try:
+                target.chmod(target.stat().st_mode | 0o200)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -355,6 +397,58 @@ def _exact_two_sided_sign_pvalue(n_pos: int, n_neg: int) -> float:
     return min(1.0, 2.0 * tail)
 
 
+def _paired_sign_flip_pvalue(non_tie_gains: list[float], seed: int = 202614, mc_samples: int = 4000) -> float:
+    """One-sided paired sign-flip permutation p-value P(sum_perm >= sum_obs | H0: symmetric +/-)."""
+    k = len(non_tie_gains)
+    if k == 0:
+        return 1.0
+    obs_sum = sum(non_tie_gains)
+    if obs_sum <= 0.0:
+        return 1.0
+    mags = [abs(x) for x in non_tie_gains]
+    if k <= 15:
+        total = 1 << k
+        ge = 0
+        for mask in range(total):
+            s = 0.0
+            for bit in range(k):
+                s += mags[bit] if ((mask >> bit) & 1) else -mags[bit]
+            if s >= obs_sum - 1e-12:
+                ge += 1
+        return ge / total
+    rng = random.Random(seed)
+    ge = 1  # include observed configuration (+1 / (M+1) exact Monte Carlo p-value)
+    for _ in range(mc_samples):
+        s = sum(m if rng.getrandbits(1) else -m for m in mags)
+        if s >= obs_sum - 1e-12:
+            ge += 1
+    return ge / (mc_samples + 1)
+
+
+def validate_quality_vs_per_case(
+    quality: float,
+    cand_pc_raw: dict[str, list[float]],
+    rel_tol: float = 0.05,
+) -> tuple[bool, dict[str, float]]:
+    """Verify self-reported quality matches sum or mean of per_case (means or raw trials)."""
+    means_map = flatten_per_case_means(cand_pc_raw) or {}
+    means = list(means_map.values())
+    flat_all = [x for vals in cand_pc_raw.values() for x in vals]
+    if not means or not flat_all:
+        return True, {}
+    candidates = {
+        "sum_case_means": sum(means),
+        "mean_case_means": sum(means) / len(means),
+        "sum_all_trials": sum(flat_all),
+        "mean_all_trials": sum(flat_all) / len(flat_all),
+    }
+    for val in candidates.values():
+        denom = max(abs(val), 1.0)
+        if abs(quality - val) <= max(1e-4, abs(rel_tol) * denom):
+            return True, candidates
+    return False, candidates
+
+
 def evaluate_per_case_gate(
     baseline_raw: dict[str, list[float]],
     candidate_raw: dict[str, list[float]],
@@ -368,9 +462,12 @@ def evaluate_per_case_gate(
     min_detectable_effect: float = 0.0,
     noise_leeway: float = 0.0,
     strict_ci: bool = False,
+    min_effective_pairs: int = 3,
+    max_perm_pvalue: float = 0.25,
+    allow_unpaired_means: bool = False,
     seed: int = 202614,
 ) -> dict[str, Any]:
-    """Deterministic (`1e-6` per-case) OR Stochastic (paired block-bootstrap + sign test) gate."""
+    """Deterministic (`1e-6` per-case) OR Stochastic (Stratified Paired Bootstrap + Sign-Flip Permutation) gate."""
     anchors = set(anchor_cases or [])
     missing = sorted(set(baseline_raw.keys()) - set(candidate_raw.keys()))
     shared_keys = sorted(set(baseline_raw.keys()) & set(candidate_raw.keys()))
@@ -413,6 +510,7 @@ def evaluate_per_case_gate(
     family_deltas: dict[str, list[float]] = {}
     regressed_cases: list[dict[str, Any]] = []
     improved_cases: list[dict[str, Any]] = []
+    unequal_replicate_cases: list[dict[str, Any]] = []
     case_ranking: list[tuple[str, float, float]] = []
     n_pos_pairs = 0
     n_neg_pairs = 0
@@ -426,6 +524,13 @@ def evaluate_per_case_gate(
                 for b, c in zip(b_list, c_list)
             ]
         else:
+            unequal_replicate_cases.append(
+                {"case_id": k, "baseline_replicates": len(b_list), "candidate_replicates": len(c_list)}
+            )
+            warnings.append(
+                f"UNEQUAL_REPLICATE_COUNT on '{k}': baseline has {len(b_list)} seeds vs candidate {len(c_list)} "
+                f"(pairing broken; pass equal-length seed lists or --allow-unpaired-means)."
+            )
             b_m = sum(b_list) / len(b_list)
             c_m = sum(c_list) / len(c_list)
             pair_gains = [(c_m - b_m) if direction == "maximize" else (b_m - c_m)]
@@ -454,12 +559,18 @@ def evaluate_per_case_gate(
     fragile = [cid for cid, _, _ in sorted_fragile[: max(1, min(5, len(sorted_fragile)))]]
 
     if resolved_mode == "deterministic":
-        passed = len(missing) == 0 and len(anchor_failures) == 0 and len(regressed_cases) == 0
+        passed = (
+            len(missing) == 0
+            and len(anchor_failures) == 0
+            and len(regressed_cases) == 0
+            and (allow_unpaired_means or len(unequal_replicate_cases) == 0)
+        )
         return {
             "eval_mode": "deterministic",
             "passed": passed,
             "shared_cases": len(shared_keys),
             "missing_cases": missing,
+            "unequal_replicate_cases": unequal_replicate_cases,
             "anchor_failures": anchor_failures,
             "improved_count": len(improved_cases),
             "regressed_count": len(regressed_cases),
@@ -469,11 +580,7 @@ def evaluate_per_case_gate(
             "warnings": warnings,
         }
 
-    # Stochastic mode: Stratified Paired Bootstrap + exact two-sided sign test.
-    # - Multi-seed case families (K_f >= 2) are resampled WITH replacement within each family
-    #   stratum (preserving fixed benchmark suite weights while modeling seed variance).
-    # - Deterministic anchor cases contribute their exact verified delta.
-    # - Single-seed non-anchor stochastic cases pool into a shared stratum for paired bootstrap.
+    # Stochastic mode: Stratified Paired Bootstrap + exact paired sign-flip permutation test.
     multi_seed_strata: list[list[float]] = []
     single_seed_pool: list[float] = []
     fixed_anchor_deltas: list[float] = []
@@ -486,6 +593,8 @@ def evaluate_per_case_gate(
             single_seed_pool.extend(glist)
 
     all_pair_gains = [g for g_list in family_deltas.values() for g in g_list]
+    non_tie_gains = [g for g in all_pair_gains if abs(g) > abs(tol)]
+    effective_non_tie = len(non_tie_gains)
     mean_gain = sum(all_pair_gains) / max(1, len(all_pair_gains))
     variance = (
         sum((g - mean_gain) ** 2 for g in all_pair_gains) / max(1, len(all_pair_gains) - 1)
@@ -515,27 +624,41 @@ def evaluate_per_case_gate(
         ci_low, ci_high = 0.0, 0.0
 
     sign_p = _exact_two_sided_sign_pvalue(n_pos_pairs, n_neg_pairs)
+    perm_p = _paired_sign_flip_pvalue(non_tie_gains, seed=seed)
 
-    # Check if any multi-seed family collapsed systematically (e.g. >=3 replicates and ALL lost)
+    # Catch systematic collapse on ANY multi-seed family (K_f >= 2 and ALL seeds lost!)
     collapsed_families = [
         fam for fam, glist in family_deltas.items()
-        if len(glist) >= 3 and all(g < -abs(tol) for g in glist)
+        if len(glist) >= 2 and all(g < -abs(tol) for g in glist)
     ]
 
+    if effective_non_tie < min_effective_pairs:
+        warnings.append(
+            f"UNDERPOWERED_NON_TIE_PAIRS: only {effective_non_tie} non-tie paired observations "
+            f"(minimum required: {min_effective_pairs}). Run more seeds before promoting!"
+        )
+
     ci_floor = 0.0 if strict_ci else -abs(noise_leeway)
+    ci_ok = (ci_low > 0.0) if strict_ci else (ci_low >= ci_floor - 1e-12)
     passed = (
         len(missing) == 0
+        and (allow_unpaired_means or len(unequal_replicate_cases) == 0)
         and len(anchor_failures) == 0
         and len(collapsed_families) == 0
+        and effective_non_tie >= min_effective_pairs
+        and perm_p <= max_perm_pvalue + 1e-12
         and mean_gain > min_detectable_effect + 1e-12
-        and ci_low >= ci_floor - 1e-12
+        and ci_ok
     )
     return {
         "eval_mode": "stochastic",
         "passed": passed,
         "shared_cases": len(shared_keys),
         "total_paired_samples": len(all_pair_gains),
+        "effective_non_tie_pairs": effective_non_tie,
+        "min_effective_pairs": min_effective_pairs,
         "missing_cases": missing,
+        "unequal_replicate_cases": unequal_replicate_cases,
         "anchor_failures": anchor_failures,
         "collapsed_families": collapsed_families,
         "mean_paired_gain": round(mean_gain, 6),
@@ -546,6 +669,8 @@ def evaluate_per_case_gate(
         "paired_wins": n_pos_pairs,
         "paired_losses": n_neg_pairs,
         "sign_test_pvalue": round(sign_p, 6),
+        "paired_perm_pvalue": round(perm_p, 6),
+        "max_perm_pvalue": max_perm_pvalue,
         "improved_count": len(improved_cases),
         "regressed_count": len(regressed_cases),
         "regressed_cases": regressed_cases,
@@ -679,16 +804,17 @@ def cmd_init(args: argparse.Namespace) -> int:
         archive_dir = work_root / "archive"
 
         base_snap = archive_dir / args.base_tag / "code"
-        copy_clean_tree(base_dir, base_snap, include_weights=inc_w, hardlink_immutable=False)
+        copy_clean_tree(base_dir, base_snap, include_weights=inc_w, hardlink_immutable=False, make_writable=True)
 
         lane_entries: dict[str, dict[str, Any]] = {}
         for lname, lfiles in lanes_spec.items():
             dst = lanes_dir / lname / "code"
-            copy_clean_tree(base_snap, dst, include_weights=inc_w, hardlink_immutable=False)
+            copy_clean_tree(base_snap, dst, include_weights=inc_w, hardlink_immutable=False, make_writable=True)
             lane_entries[lname] = {"code_dir": str(dst), "allowlist": lfiles}
 
         fused_dst = lanes_dir / "fused" / "code"
-        copy_clean_tree(base_snap, fused_dst, include_weights=inc_w, hardlink_immutable=False)
+        copy_clean_tree(base_snap, fused_dst, include_weights=inc_w, hardlink_immutable=False, make_writable=True)
+        seal_archive_readonly(base_snap, include_weights=inc_w)
 
         manifest = {
             "schema_version": "dual-swarm-manifest-v1.4",
@@ -728,6 +854,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "status": "GENESIS",
                 "quality": args.base_quality,
                 "speed_s": args.base_speed_s,
+                "code_file_count": base_cnt,
+                "code_sha256": base_sha,
                 "axes": [],
                 "reason": f"Initialized Dual-Swarm Ratchet v1.4 workspace (profile={profile}, eval_mode={args.eval_mode})",
                 "prev_hash": "0" * 64,
@@ -757,6 +885,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "utility_decay": 0.90,
                 "min_utility_threshold": 1e-5,
                 "max_stagnant_rounds": 4,
+                "max_holdout_evals": args.max_holdout_evals,
+                "holdout_evals_since_reanchor": 0,
                 "evaluated_rounds": 0,
                 "infra_skip_count": 0,
                 "stagnant_rounds": 0,
@@ -791,6 +921,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                         "generation": 0,
                         "quality": args.base_quality,
                         "speed_s": args.base_speed_s,
+                        "code_file_count": base_cnt,
+                        "code_sha256": base_sha,
                         "children_count": 0,
                         "snapshot_dir": str(base_snap),
                         "per_case_raw": base_pc_raw,
@@ -842,7 +974,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def _parse_component_spec(raw: str) -> dict[str, Any]:
-    """Parse 'name:weight=0.69,headroom=25,role=speed,observable=online_only'."""
+    """Parse 'name:weight=0.69,headroom=25,role=speed,observable=online_only' (or current=...,ceiling=...)."""
     if ":" not in raw:
         raise ValueError(f"Invalid --component '{raw}': expected 'name:weight=...,headroom=...'")
     name, kv_str = raw.split(":", 1)
@@ -857,12 +989,16 @@ def _parse_component_spec(raw: str) -> dict[str, Any]:
             continue
         k, v = tok.split("=", 1)
         k, v = k.strip(), v.strip()
-        if k in ("weight", "headroom"):
+        if k in ("weight", "headroom", "current", "ceiling"):
             comp[k] = float(v)
         else:
             comp[k] = v
+    if "headroom" not in comp and "current" in comp and "ceiling" in comp:
+        comp["headroom"] = abs(float(comp["ceiling"]) - float(comp["current"]))
     if "weight" not in comp or "headroom" not in comp:
-        raise ValueError(f"Component '{name}' must specify both weight=<float> and headroom=<float>")
+        raise ValueError(
+            f"Component '{name}' must specify weight=<float> and either headroom=<float> or current=...,ceiling=..."
+        )
     return comp
 
 
@@ -943,6 +1079,8 @@ def cmd_align_objective(args: argparse.Namespace) -> int:
             "low_leverage_traps": low_leverage_traps,
             "unobservable_dominant_axes": unobservable_dominant,
             "requires_external_ab_probe": len(unobservable_dominant) > 0,
+            "strict_tradeoff": bool(args.strict_tradeoff),
+            "objective_mismatch_alert": False,
             "directives": directives,
             "components": comps,
             "external_probes": prev_probes,
@@ -955,7 +1093,8 @@ def cmd_align_objective(args: argparse.Namespace) -> int:
             atomic_write_json(manifest_path, m)
         if crowns_path.is_file():
             c = json.loads(crowns_path.read_text(encoding="utf-8"))
-            if c.get("recommended_phase") == "ALIGN_OBJECTIVE_FIRST":
+            c["objective_mismatch_alert"] = False
+            if c.get("recommended_phase") in ("ALIGN_OBJECTIVE_FIRST", "REALIGN_OBJECTIVE"):
                 c["recommended_phase"] = "BRS_BROAD"
             atomic_write_json(crowns_path, c)
 
@@ -1024,21 +1163,60 @@ def cmd_probe_transfer(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _recompute_prediction_stats(pdata: dict[str, Any], direction: str = "maximize") -> None:
+    done = [p for p in pdata.get("predictions", []) if p.get("actual") is not None]
+    pdata["reconciled_count"] = len(done)
+    if not done:
+        pdata["coverage_rate"] = None
+        pdata["mean_signed_error"] = None
+        pdata["optimism_bias_alert"] = False
+        pdata["calibration_poor_alert"] = False
+        return
+    cov = sum(1 for p in done if p.get("in_interval")) / len(done)
+    mse = sum(float(p["signed_error"]) for p in done) / len(done)
+    pdata["coverage_rate"] = round(cov, 4)
+    pdata["mean_signed_error"] = round(mse, 4)
+
+    def _is_opt_miss(p: dict[str, Any]) -> bool:
+        return bool(p["actual"] < p["low"]) if direction == "maximize" else bool(p["actual"] > p["high"])
+
+    recent_opt = _is_opt_miss(done[-1]) or (cov < 0.50 and any(_is_opt_miss(p) for p in done[-2:]))
+    pdata["optimism_bias_alert"] = bool(recent_opt)
+    pdata["calibration_poor_alert"] = bool(len(done) >= 2 and cov < 0.50)
+
+
 def cmd_predict_external(args: argparse.Namespace) -> int:
     work_root = Path(args.work_root).resolve()
     pred_path = work_root / "prediction_ledger.json"
     align_path = work_root / "objective_alignment.json"
+    crowns_path = work_root / "pareto_crowns.json"
 
     if args.high < args.low:
         print(f"[ERROR] --high ({args.high}) must be >= --low ({args.low})", file=sys.stderr)
         return 2
 
     with workspace_lock(work_root):
+        direction = "maximize"
+        if crowns_path.is_file():
+            direction = json.loads(crowns_path.read_text(encoding="utf-8")).get("direction", "maximize")
         pdata = (
             json.loads(pred_path.read_text(encoding="utf-8"))
             if pred_path.is_file()
-            else {"reconciled_count": 0, "optimism_bias_alert": False, "predictions": []}
+            else {"reconciled_count": 0, "optimism_bias_alert": False, "predictions": [], "revision_history": []}
         )
+        _recompute_prediction_stats(pdata, direction=direction)
+
+        # Immutable reconciled entries: NEVER allow overwriting an already-reconciled prediction!
+        existing = next((p for p in pdata.get("predictions", []) if p.get("candidate") == args.candidate), None)
+        if existing is not None and existing.get("actual") is not None:
+            print(
+                f"[REJECT] Prediction for candidate '{args.candidate}' is already reconciled "
+                f"(actual={existing['actual']}, band=[{existing['low']}, {existing['high']}]) and IMMUTABLE! "
+                f"Post-hoc rewriting of reconciled predictions is forbidden.",
+                file=sys.stderr,
+            )
+            return 2
+
         unobs = [u.strip() for u in (args.unobservable_factors or "").split(",") if u.strip()]
         if align_path.is_file():
             adata = json.loads(align_path.read_text(encoding="utf-8"))
@@ -1047,27 +1225,38 @@ def cmd_predict_external(args: argparse.Namespace) -> int:
                     unobs.append(ax)
 
         reconciled_n = int(pdata.get("reconciled_count", 0))
+        cov_rate = pdata.get("coverage_rate")
         has_unobs = len(unobs) > 0
-        if args.point is not None and (has_unobs or reconciled_n < 2):
+        poor_calib = bool(pdata.get("optimism_bias_alert") or pdata.get("calibration_poor_alert") or (cov_rate is not None and cov_rate < 0.50))
+        if args.point is not None and (has_unobs or reconciled_n < 2 or poor_calib):
             print(
-                f"[REJECT] Point estimate ({args.point}) FORBIDDEN when unobservable external factors "
-                f"exist ({unobs}) or <2 reconciled historical anchors exist (have {reconciled_n}). "
-                f"Report an honest [low, high] interval only!",
+                f"[REJECT] Point estimate ({args.point}) FORBIDDEN when unobservable external factors exist ({unobs}), "
+                f"<2 reconciled anchors exist (have {reconciled_n}), or interval coverage is <50% / biased "
+                f"(coverage={cov_rate}, optimism_alert={pdata.get('optimism_bias_alert')}). Report [low, high] interval only!",
                 file=sys.stderr,
             )
             return 2
 
         width = args.high - args.low
-        min_width = float(args.min_unobservable_width) if has_unobs else 0.0
-        if pdata.get("optimism_bias_alert"):
-            min_width *= 1.5
-        if has_unobs and width < min_width - 1e-9:
-            print(
-                f"[REJECT] Interval [{args.low}, {args.high}] (width={width:.2f}) is overconfidently narrow "
-                f"given unobservable factors {unobs}; minimum required width is {min_width:.2f}.",
-                file=sys.stderr,
-            )
-            return 2
+        mag = max(abs(args.low), abs(args.high))
+        scale_ref = mag if mag > 1.0 else 1.0
+        if has_unobs:
+            if args.min_unobservable_width is not None:
+                min_width = float(args.min_unobservable_width)
+            else:
+                min_width = float(args.min_rel_unobservable_width) * scale_ref
+            if pdata.get("optimism_bias_alert") or pdata.get("calibration_poor_alert"):
+                min_width *= 1.5
+            if width < min_width - 1e-9:
+                print(
+                    f"[REJECT] Interval [{args.low}, {args.high}] (width={width:.4f}) is overconfidently narrow "
+                    f"given unobservable factors {unobs} (scale={scale_ref:.4f}); minimum required width is {min_width:.4f}.",
+                    file=sys.stderr,
+                )
+                return 2
+
+        if existing is not None:
+            pdata.setdefault("revision_history", []).append(dict(existing))
 
         rec = {
             "candidate": args.candidate,
@@ -1084,6 +1273,7 @@ def cmd_predict_external(args: argparse.Namespace) -> int:
         preds = [p for p in pdata.get("predictions", []) if p.get("candidate") != args.candidate]
         preds.append(rec)
         pdata["predictions"] = preds
+        _recompute_prediction_stats(pdata, direction=direction)
         atomic_write_json(pred_path, pdata)
 
     print(
@@ -1096,10 +1286,14 @@ def cmd_predict_external(args: argparse.Namespace) -> int:
 def cmd_reconcile_external(args: argparse.Namespace) -> int:
     work_root = Path(args.work_root).resolve()
     pred_path = work_root / "prediction_ledger.json"
+    crowns_path = work_root / "pareto_crowns.json"
     with workspace_lock(work_root):
         if not pred_path.is_file():
             print(f"[ERROR] {pred_path} not found", file=sys.stderr)
             return 2
+        direction = "maximize"
+        if crowns_path.is_file():
+            direction = json.loads(crowns_path.read_text(encoding="utf-8")).get("direction", "maximize")
         pdata = json.loads(pred_path.read_text(encoding="utf-8"))
         matched = None
         for p in pdata.get("predictions", []):
@@ -1109,6 +1303,13 @@ def cmd_reconcile_external(args: argparse.Namespace) -> int:
         if matched is None:
             print(f"[ERROR] No recorded prediction for candidate '{args.candidate}'", file=sys.stderr)
             return 2
+        if matched.get("actual") is not None and not args.allow_reconcile_update:
+            print(
+                f"[REJECT] Candidate '{args.candidate}' was already reconciled (actual={matched['actual']}). "
+                f"Pass --allow-reconcile-update only if correcting a typo in the official final leaderboard score.",
+                file=sys.stderr,
+            )
+            return 2
 
         mid = matched["point"] if matched.get("point") is not None else 0.5 * (matched["low"] + matched["high"])
         matched["actual"] = args.actual
@@ -1117,18 +1318,15 @@ def cmd_reconcile_external(args: argparse.Namespace) -> int:
         matched["signed_error"] = round(args.actual - mid, 4)
         matched["notes"] = args.notes
 
-        done = [p for p in pdata["predictions"] if p.get("actual") is not None]
-        pdata["reconciled_count"] = len(done)
-        pdata["coverage_rate"] = round(sum(1 for p in done if p["in_interval"]) / len(done), 4)
-        pdata["mean_signed_error"] = round(sum(p["signed_error"] for p in done) / len(done), 4)
-        pdata["optimism_bias_alert"] = bool(args.actual < matched["low"])
+        _recompute_prediction_stats(pdata, direction=direction)
         atomic_write_json(pred_path, pdata)
 
-    tag = "IN_BAND" if matched["in_interval"] else ("OPTIMISM_MISS" if args.actual < matched["low"] else "MISS_HIGH")
+    opt_miss = (args.actual < matched["low"]) if direction == "maximize" else (args.actual > matched["high"])
+    tag = "IN_BAND" if matched["in_interval"] else ("OPTIMISM_MISS" if opt_miss else "MISS_CONSERVATIVE")
     print(
         f"=== RECONCILE-EXTERNAL [{tag}] candidate={args.candidate} actual={args.actual} "
         f"band=[{matched['low']}, {matched['high']}] err={matched['signed_error']} "
-        f"coverage={pdata['coverage_rate']} ==="
+        f"coverage={pdata['coverage_rate']} optimism_alert={pdata['optimism_bias_alert']} ==="
     )
     return 0
 
@@ -1356,12 +1554,16 @@ def cmd_gate_replay(args: argparse.Namespace) -> int:
         min_detectable_effect=args.min_detectable_effect,
         noise_leeway=args.noise_leeway,
         strict_ci=args.strict_ci,
+        min_effective_pairs=args.min_effective_pairs,
+        max_perm_pvalue=args.max_perm_pvalue,
+        allow_unpaired_means=args.allow_unpaired_means,
     )
     if args.out:
         atomic_write_json(Path(args.out), verdict)
     tag = "PASS" if verdict["passed"] else "FAIL"
     extra = (
-        f"mean_gain={verdict['mean_paired_gain']} CI=[{verdict['ci_low']}, {verdict['ci_high']}] p={verdict['sign_test_pvalue']}"
+        f"mean_gain={verdict['mean_paired_gain']} CI=[{verdict['ci_low']}, {verdict['ci_high']}] "
+        f"eff_pairs={verdict['effective_non_tie_pairs']} p_perm={verdict['paired_perm_pvalue']}"
         if verdict["eval_mode"] == "stochastic"
         else f"improved={verdict['improved_count']} regressed={verdict['regressed_count']}"
     )
@@ -1374,19 +1576,110 @@ def cmd_gate_replay(args: argparse.Namespace) -> int:
     return 0 if verdict["passed"] else 1
 
 
-def _verify_and_read_ledger(ledger_path: Path) -> tuple[int, str]:
+def _normalize_axis_token(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", raw.strip().lower()).strip("_")
+
+
+def _verify_and_read_ledger(ledger_path: Path) -> tuple[int, str, list[dict[str, Any]]]:
     lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     prev_hash = "0" * 64
+    entries: list[dict[str, Any]] = []
     for idx, ln in enumerate(lines):
         obj = json.loads(ln)
+        if obj.get("seq") != idx:
+            raise RuntimeError(f"Ledger sequence discontinuity at line {idx}: got seq={obj.get('seq')}!")
         if obj.get("prev_hash") != prev_hash:
             raise RuntimeError(f"Ledger hash-chain broken at seq={idx}!")
         saved_hash = obj.pop("entry_hash", "")
         calc_hash = sha256_json_line(obj)
         if saved_hash != calc_hash:
             raise RuntimeError(f"Ledger tamper detected at seq={idx}!")
+        obj["entry_hash"] = saved_hash
+        entries.append(obj)
         prev_hash = saved_hash
-    return len(lines), prev_hash
+    return len(lines), prev_hash, entries
+
+
+def cmd_verify_ledger(args: argparse.Namespace) -> int:
+    """Forensically verify hash-chain, archived code SHA-256 digests, and DGM/crowns state parity."""
+    work_root = Path(args.work_root).resolve()
+    ledger_path = work_root / "rsi_ledger.jsonl"
+    dgm_path = work_root / "dgm_archive.json"
+    crowns_path = work_root / "pareto_crowns.json"
+    manifest_path = work_root / "MANIFEST.json"
+
+    for req in (ledger_path, dgm_path, crowns_path, manifest_path):
+        if not req.is_file():
+            print(f"[ERROR] Missing state file: {req}", file=sys.stderr)
+            return 2
+
+    try:
+        count, tip_hash, entries = _verify_and_read_ledger(ledger_path)
+    except RuntimeError as exc:
+        print(f"=== VERIFY-LEDGER [FAIL] {exc} ===", file=sys.stderr)
+        return 2
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    inc_w = bool(manifest.get("include_weights", False))
+    dgm = json.loads(dgm_path.read_text(encoding="utf-8"))
+    crowns = json.loads(crowns_path.read_text(encoding="utf-8"))
+
+    violations: list[str] = []
+    expected_head = entries[0]["candidate"]
+    ledger_code_shas: dict[str, str] = {}
+    valid_promoted_candidates: set[str] = set()
+
+    for e in entries:
+        st = e.get("status")
+        cand = e.get("candidate")
+        if e.get("code_sha256"):
+            ledger_code_shas[cand] = e["code_sha256"]
+        if st in ("GENESIS", "PASS", "ADJUDICATED_PASS", "PARETO_PASS", "STEPPING_STONE"):
+            valid_promoted_candidates.add(cand)
+        if st == "GENESIS":
+            expected_head = cand
+        elif st in ("PASS", "ADJUDICATED_PASS") and e.get("advanced_head", True):
+            expected_head = cand
+
+    if dgm.get("head_id") != expected_head:
+        violations.append(
+            f"dgm_archive.json head_id='{dgm.get('head_id')}' != ledger-derived head='{expected_head}' (out-of-band tamper!)"
+        )
+
+    for nid, nspec in dgm.get("nodes", {}).items():
+        if nid not in valid_promoted_candidates:
+            violations.append(f"dgm_archive.json node '{nid}' has no valid promotion entry in rsi_ledger.jsonl")
+            continue
+        sdir = Path(nspec.get("snapshot_dir", ""))
+        if not sdir.is_dir():
+            violations.append(f"archive snapshot missing for node '{nid}': {sdir}")
+            continue
+        live_cnt, live_sha = compute_path_sha256(sdir, include_weights=inc_w)
+        rec_sha = nspec.get("code_sha256")
+        led_sha = ledger_code_shas.get(nid)
+        if rec_sha and live_sha != rec_sha:
+            violations.append(f"archive snapshot tampered for '{nid}': live={live_sha[:16]} != dgm={rec_sha[:16]}")
+        if led_sha and live_sha != led_sha:
+            violations.append(f"archive snapshot mismatch vs ledger for '{nid}': live={live_sha[:16]} != ledger={led_sha[:16]}")
+        if nspec.get("code_file_count") is not None and live_cnt != int(nspec["code_file_count"]):
+            violations.append(f"archive file count changed for '{nid}': live={live_cnt} != recorded={nspec['code_file_count']}")
+
+    for crown_key in ("max_quality_crown", "max_speed_crown"):
+        ck = crowns.get(crown_key)
+        if ck and ck.get("candidate") not in valid_promoted_candidates:
+            violations.append(f"pareto_crowns.json {crown_key} references unverified candidate '{ck.get('candidate')}'")
+
+    if violations:
+        print("=== VERIFY-LEDGER [FAIL] ===", file=sys.stderr)
+        for v in violations:
+            print(f"  - {v}", file=sys.stderr)
+        return 2
+
+    print(
+        f"=== VERIFY-LEDGER v1.4 [PASS] entries={count} head={expected_head} "
+        f"verified_snapshots={len(dgm.get('nodes', {}))} tip={tip_hash[:16]} ==="
+    )
+    return 0
 
 
 def cmd_ledger_record(args: argparse.Namespace) -> int:
@@ -1396,11 +1689,13 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
     dgm_path = work_root / "dgm_archive.json"
     manifest_path = work_root / "MANIFEST.json"
     align_path = work_root / "objective_alignment.json"
+    lessons_path = work_root / "evoskill_lessons.json"
 
     if args.status == "ADJUDICATED_PASS":
-        if not args.adjudicator.strip() or not args.adjudication_evidence.strip():
+        if not args.adjudicator.strip() or len(args.adjudication_evidence.strip()) < 16:
             print(
-                "[ERROR] --status ADJUDICATED_PASS requires both --adjudicator and --adjudication-evidence!",
+                "[ERROR] --status ADJUDICATED_PASS requires --adjudicator and substantive "
+                "--adjudication-evidence (>=16 chars citing multi-seed/domain proof)!",
                 file=sys.stderr,
             )
             return 2
@@ -1412,7 +1707,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 return 2
 
         try:
-            seq, prev_hash = _verify_and_read_ledger(ledger_path)
+            seq, prev_hash, _ = _verify_and_read_ledger(ledger_path)
         except RuntimeError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 2
@@ -1429,6 +1724,28 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         if not manifest.get("objective_aligned"):
             print("  [WARN] objective_alignment.json missing; run 'align-objective' to avoid optimizing low-leverage traps!", file=sys.stderr)
 
+        # Resolve candidate source directory BEFORE ledger hashing so code_sha256 is cryptographically bound!
+        if args.snapshot_dir:
+            snap_src = Path(args.snapshot_dir).resolve()
+        elif len(manifest.get("lanes", {})) == 1 and manifest.get("profile") == "lite":
+            only_lane = next(iter(manifest["lanes"].values()))
+            snap_src = Path(only_lane["code_dir"])
+        else:
+            snap_src = Path(manifest["fused_code_dir"])
+
+        cand_file_cnt, cand_code_sha = (
+            compute_path_sha256(snap_src, include_weights=inc_w) if snap_src.is_dir() else (0, None)
+        )
+        if args.expected_code_sha256:
+            exp_sha = args.expected_code_sha256.strip().lower()
+            if (cand_code_sha or "").lower() != exp_sha:
+                print(
+                    f"[REJECT] Code digest mismatch (TOCTOU detected): candidate dir sha256={cand_code_sha} "
+                    f"!= --expected-code-sha256={exp_sha}!",
+                    file=sys.stderr,
+                )
+                return 2
+
         direction = crowns.get("direction", "maximize")
         eval_mode = args.eval_mode if args.eval_mode != "auto" else manifest.get("eval_mode", "auto")
         anchors = (
@@ -1443,7 +1760,48 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         head_s = head_node.get("speed_s")
         leeway = float(dgm.get("noise_leeway", 0.005))
 
-        # Check Objective Alignment trade-off warning (e.g., B05 sacrificing dominant speed for trapped quality!)
+        axes = [a.strip() for a in (args.axes or "").split(",") if a.strip()]
+
+        # Programmatic Falsified-Mechanism Collision Guard (P2 #14)
+        if axes and lessons_path.is_file() and args.status not in ("REJECT", "INFRA_SKIP") and not args.override_falsified:
+            ldata = json.loads(lessons_path.read_text(encoding="utf-8"))
+            fals_map: dict[str, str] = {}
+            for fm in ldata.get("falsified_mechanisms", []):
+                fid = str(fm.get("id", ""))
+                if fid:
+                    fals_map[_normalize_axis_token(fid)] = fid
+                for fax in fm.get("axes", []):
+                    nt = _normalize_axis_token(str(fax))
+                    if nt:
+                        fals_map[nt] = fid or str(fax)
+            collisions = [
+                f"{ax} -> {fals_map[_normalize_axis_token(ax)]}"
+                for ax in axes
+                if _normalize_axis_token(ax) in fals_map
+            ]
+            if collisions:
+                print(
+                    f"[REJECT] FALSIFIED_MECHANISM_COLLISION: candidate axes collide with proven dead-ends "
+                    f"{collisions}! Pass --override-falsified ONLY with a fundamentally new mechanism.",
+                    file=sys.stderr,
+                )
+                return 2
+
+        cand_pc_raw = load_per_case_raw(args.per_case_json)
+        if cand_pc_raw is not None and args.status != "INFRA_SKIP" and not args.allow_derived_quality:
+            q_ok, agg_candidates = validate_quality_vs_per_case(
+                args.quality, cand_pc_raw, rel_tol=args.score_consistency_tol
+            )
+            if not q_ok:
+                print(
+                    f"[REJECT] QUALITY_PER_CASE_MISMATCH: self-reported --quality ({args.quality}) contradicts "
+                    f"--per-case-json aggregates {agg_candidates} (tol={args.score_consistency_tol}). "
+                    f"Pass --allow-derived-quality ONLY if quality is an external non-linear composite.",
+                    file=sys.stderr,
+                )
+                return 2
+
+        # Check Objective Alignment trade-off warning / enforcement (P1 #12)
         alignment_warnings: list[str] = []
         if align_data and head_q is not None and head_s is not None:
             q_share = float(align_data.get("quality_leverage_share", 0.5))
@@ -1455,36 +1813,72 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                     f"LOW_LEVERAGE_TRADE_WARNING: quality share is only {q_share*100:.1f}% vs speed {s_share*100:.1f}%, "
                     f"yet candidate slowed down by +{s_slowdown:.4f}s!"
                 )
-                for w in alignment_warnings:
-                    print(f"  [WARN] {w}", file=sys.stderr)
+            elif s_share < 0.05 and q_share >= 0.40 and s_slowdown < 0 and q_gain < 0:
+                alignment_warnings.append(
+                    f"LOW_LEVERAGE_TRADE_WARNING: speed share is only {s_share*100:.1f}% vs quality {q_share*100:.1f}%, "
+                    f"yet candidate sacrificed quality ({q_gain:.4f}) for low-leverage speed!"
+                )
+            for w in alignment_warnings:
+                print(f"  [WARN] {w}", file=sys.stderr)
+            if alignment_warnings and (args.enforce_alignment_tradeoff or align_data.get("strict_tradeoff")):
+                if args.status in ("PASS", "ADJUDICATED_PASS"):
+                    print(f"[REJECT] Blocked by strict objective-alignment trade-off policy: {alignment_warnings[0]}", file=sys.stderr)
+                    return 2
 
-        axes = [a.strip() for a in (args.axes or "").split(",") if a.strip()]
         requested_status = args.status
         effective_status = requested_status
         reason_notes = [args.reason] + alignment_warnings
         per_case_verdict: dict[str, Any] | None = None
-        cand_pc_raw = load_per_case_raw(args.per_case_json)
         ref_pc_raw = (
             load_per_case_raw(args.baseline_per_case_json)
             or head_node.get("per_case_raw")
             or ({k: [float(v)] for k, v in head_node["per_case"].items()} if head_node.get("per_case") else None)
         )
 
+        # Holdout reuse budget & multiple-testing alpha tightening (P1 #8)
+        holdout_evals = int(crowns.get("holdout_evals_since_reanchor", 0))
+        max_holdout_evals = int(args.max_holdout_evals or crowns.get("max_holdout_evals", 10))
+        if args.fresh_seed_confirmed:
+            holdout_evals = 0
+        elif cand_pc_raw is not None and requested_status != "INFRA_SKIP":
+            holdout_evals += 1
+        eff_max_perm_p = max(0.05, float(args.max_perm_pvalue) / math.sqrt(max(1, holdout_evals)))
+
         beats_head = False
 
         if requested_status == "INFRA_SKIP":
             crowns["infra_skip_count"] = int(crowns.get("infra_skip_count", 0)) + 1
         elif requested_status == "ADJUDICATED_PASS":
-            # First-class governance adjudication (v1.4 Upgrade #4)
-            if parent_id in dgm["nodes"]:
-                dgm["nodes"][parent_id]["children_count"] = int(dgm["nodes"][parent_id].get("children_count", 0)) + 1
             if cand_pc_raw is not None and ref_pc_raw is not None:
                 per_case_verdict = evaluate_per_case_gate(
                     ref_pc_raw, cand_pc_raw, direction=direction, eval_mode=eval_mode,
                     tol=args.case_tol, anchor_cases=anchors, noise_leeway=leeway,
+                    min_effective_pairs=args.min_effective_pairs, max_perm_pvalue=eff_max_perm_p,
                 )
                 crowns["fragile_cases_for_drs"] = per_case_verdict["fragile_cases_for_drs"]
+                if per_case_verdict.get("anchor_failures") and not args.override_anchors:
+                    print(
+                        f"[REJECT] ADJUDICATED_PASS blocked: deterministic anchor cases regressed "
+                        f"{per_case_verdict['anchor_failures']}! Pass --override-anchors ONLY when retiring an anchor.",
+                        file=sys.stderr,
+                    )
+                    return 2
+            if (
+                head_q is not None
+                and not _is_better_quality(args.quality, float(head_q), direction)
+                and not _within_dgm_leeway(args.quality, float(head_q), leeway, direction)
+                and not args.allow_quality_reanchor
+            ):
+                print(
+                    f"[REJECT] ADJUDICATED_PASS blocked: quality ({args.quality}) dropped below HEAD ({head_q}) "
+                    f"outside noise_leeway ({leeway})! Pass --allow-quality-reanchor ONLY when changing benchmark suite.",
+                    file=sys.stderr,
+                )
+                return 2
+            if parent_id in dgm["nodes"]:
+                dgm["nodes"][parent_id]["children_count"] = int(dgm["nodes"][parent_id].get("children_count", 0)) + 1
             beats_head = True
+            holdout_evals = 0
             reason_notes.append(f"ADJUDICATED by {args.adjudicator}: {args.adjudication_evidence}")
         else:
             if parent_id in dgm["nodes"]:
@@ -1495,22 +1889,36 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 per_case_verdict = evaluate_per_case_gate(
                     ref_pc_raw, cand_pc_raw, direction=direction, eval_mode=eval_mode,
                     tol=args.case_tol, anchor_cases=anchors, noise_leeway=leeway,
+                    min_effective_pairs=args.min_effective_pairs, max_perm_pvalue=eff_max_perm_p,
                 )
                 for w in per_case_verdict.get("warnings", []):
                     print(f"  [WARN] {w}", file=sys.stderr)
                 crowns["fragile_cases_for_drs"] = per_case_verdict["fragile_cases_for_drs"]
                 per_case_ok = per_case_verdict["passed"]
+                if (
+                    per_case_ok
+                    and per_case_verdict["eval_mode"] == "stochastic"
+                    and holdout_evals > max_holdout_evals
+                    and not args.fresh_seed_confirmed
+                ):
+                    per_case_ok = False
+                    w_msg = (
+                        f"HOLDOUT_REUSE_BUDGET_EXCEEDED ({holdout_evals} > {max_holdout_evals}): "
+                        f"run fresh confirmation seeds and pass --fresh-seed-confirmed to promote HEAD."
+                    )
+                    print(f"  [WARN] {w_msg}", file=sys.stderr)
+                    reason_notes.append(w_msg)
                 if not per_case_ok and effective_status == "PASS":
                     reg_ids = [r["case_id"] for r in per_case_verdict["regressed_cases"][:5]]
                     if (
-                        args.allow_stepping_stone
+                        (args.allow_stepping_stone or holdout_evals > max_holdout_evals)
                         and not per_case_verdict.get("anchor_failures")
                         and head_q is not None
-                        and _within_dgm_leeway(args.quality, float(head_q), leeway, direction)
+                        and (_within_dgm_leeway(args.quality, float(head_q), leeway, direction) or _is_better_quality(args.quality, float(head_q), direction))
                     ):
                         effective_status = "STEPPING_STONE"
                         reason_notes.append(
-                            f"Downgraded PASS->STEPPING_STONE ({per_case_verdict['eval_mode']} gate failed on {reg_ids} within leeway)"
+                            f"Downgraded PASS->STEPPING_STONE ({per_case_verdict['eval_mode']} gate / holdout reuse check on {reg_ids})"
                         )
                     else:
                         effective_status = "REJECT"
@@ -1563,6 +1971,9 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                         f"STEPPING_STONE rejected: quality={args.quality} outside DGM leeway ({leeway}) of head={head_q}"
                     )
 
+        crowns["holdout_evals_since_reanchor"] = holdout_evals
+        crowns["max_holdout_evals"] = max_holdout_evals
+
         final_reason = " | ".join(reason_notes)
         entry: dict[str, Any] = {
             "seq": seq,
@@ -1571,10 +1982,13 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             "parent_node": parent_id,
             "requested_status": requested_status,
             "status": effective_status,
+            "advanced_head": bool(beats_head),
             "adjudicator": args.adjudicator if effective_status == "ADJUDICATED_PASS" else None,
             "adjudication_evidence": args.adjudication_evidence if effective_status == "ADJUDICATED_PASS" else None,
             "quality": args.quality,
             "speed_s": args.speed_s,
+            "code_file_count": cand_file_cnt,
+            "code_sha256": cand_code_sha,
             "axes": axes,
             "eval_mode": per_case_verdict["eval_mode"] if per_case_verdict else eval_mode,
             "per_case_regressed": per_case_verdict["regressed_count"] if per_case_verdict else 0,
@@ -1587,24 +2001,15 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             f.flush()
             os.fsync(f.fileno())
 
-        # Resolve snapshot source: in `lite` 1-lane mode, auto-snapshot the single lane if fused wasn't updated!
         streaks: dict[str, int] = crowns.get("axis_failure_streaks", {})
         thresh = int(crowns.get("quarantine_streak_threshold", 3))
         advanced_head = False
 
         if effective_status in ("PASS", "ADJUDICATED_PASS", "PARETO_PASS", "STEPPING_STONE"):
-            if args.snapshot_dir:
-                snap_src = Path(args.snapshot_dir).resolve()
-            elif len(manifest.get("lanes", {})) == 1 and manifest.get("profile") == "lite":
-                only_lane = next(iter(manifest["lanes"].values()))
-                snap_src = Path(only_lane["code_dir"])
-            else:
-                snap_src = Path(manifest["fused_code_dir"])
-
             snap_dst = work_root / "archive" / args.candidate / "code"
             if snap_src.is_dir():
                 parent_snap = Path(dgm["nodes"].get(parent_id, {}).get("snapshot_dir", ""))
-                copy_clean_tree(snap_src, snap_dst, include_weights=inc_w, hardlink_immutable=False)
+                copy_clean_tree(snap_src, snap_dst, include_weights=inc_w, hardlink_immutable=False, make_writable=True)
                 if parent_snap.is_dir():
                     for f in iter_clean_files(snap_dst, include_weights=inc_w):
                         rel = f.relative_to(snap_dst)
@@ -1618,6 +2023,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                                 except OSError:
                                     if tmp_lnk.exists():
                                         tmp_lnk.unlink()
+                seal_archive_readonly(snap_dst, include_weights=inc_w)
 
             if beats_head:
                 if old_head_id in dgm["nodes"] and old_head_id != args.candidate:
@@ -1630,6 +2036,8 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                             "to_head": args.candidate,
                             "adjudicator": args.adjudicator,
                             "evidence": args.adjudication_evidence,
+                            "overrode_anchors": bool(args.override_anchors),
+                            "quality_reanchored": bool(args.allow_quality_reanchor),
                         }
                     )
                 dgm["head_generation"] = int(dgm.get("head_generation", 0)) + 1
@@ -1661,6 +2069,8 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 "generation": int(dgm.get("head_generation", 0)),
                 "quality": args.quality,
                 "speed_s": args.speed_s,
+                "code_file_count": cand_file_cnt,
+                "code_sha256": cand_code_sha,
                 "children_count": 0,
                 "snapshot_dir": str(snap_dst),
                 "per_case_raw": stored_pc_raw,
@@ -1709,6 +2119,16 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 neg.append(msg)
             crowns["negative_memory"] = neg[-25:]
 
+            # Auto-rollback dirty lane edits on REJECT in lite mode (or when --reset-on-reject is set) (P0 #2)
+            if not args.keep_dirty_on_reject and (manifest.get("profile") == "lite" or args.reset_on_reject):
+                active_pdir = Path(manifest.get("active_parent_dir", manifest["base_source"]))
+                if active_pdir.is_dir():
+                    for lspec in manifest.get("lanes", {}).values():
+                        copy_clean_tree(active_pdir, Path(lspec["code_dir"]), include_weights=inc_w, hardlink_immutable=False, make_writable=True)
+                    fused_p = Path(manifest["fused_code_dir"])
+                    if fused_p.is_dir():
+                        copy_clean_tree(active_pdir, fused_p, include_weights=inc_w, hardlink_immutable=False, make_writable=True)
+
         if effective_status != "INFRA_SKIP":
             crowns["evaluated_rounds"] = int(crowns.get("evaluated_rounds", 0)) + 1
             raw_q_gain = (
@@ -1716,15 +2136,27 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
                 if head_q is not None and effective_status in ("PASS", "ADJUDICATED_PASS")
                 else 0.0
             )
-            rel_q_gain = raw_q_gain / max(abs(float(head_q)), 1.0) if head_q is not None else (1.0 if advanced_head else 0.0)
+            # Scale-invariant dimensionless relative quality & speed gains (Fixes P12!)
+            if head_q is not None and abs(float(head_q)) > 1e-9:
+                rel_q_gain = raw_q_gain / abs(float(head_q))
+            elif head_q is not None:
+                rel_q_gain = raw_q_gain
+            else:
+                rel_q_gain = 1.0 if advanced_head else 0.0
+
             rel_s_gain = (
                 max(0.0, (float(head_s) - args.speed_s) / max(float(head_s), 1e-6))
                 if head_s is not None and effective_status in ("PASS", "ADJUDICATED_PASS", "PARETO_PASS")
                 else 0.0
             )
-            progress_signal = raw_q_gain if raw_q_gain > 1e-9 else (rel_q_gain + 0.5 * rel_s_gain)
-            cost = max(float(args.cost if args.cost is not None else max(args.speed_s, 0.1)), 1e-3)
-            inst_util = progress_signal / cost
+            progress_signal = rel_q_gain + 0.5 * rel_s_gain
+            if args.cost is not None:
+                norm_cost = max(float(args.cost), 1e-3)
+            elif head_s is not None and float(head_s) > 1e-6:
+                norm_cost = max(args.speed_s / float(head_s), 1e-3)
+            else:
+                norm_cost = 1.0
+            inst_util = progress_signal / norm_cost
             decay = float(crowns.get("utility_decay", 0.90))
             prev_ema = crowns.get("ema_marginal_utility")
             crowns["ema_marginal_utility"] = round(
@@ -1734,7 +2166,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
 
             made_real_progress = (
                 effective_status == "ADJUDICATED_PASS"
-                or (advanced_head and (raw_q_gain > 1e-9 or rel_s_gain > 1e-6 or head_q is None))
+                or (advanced_head and (rel_q_gain > 1e-9 or rel_s_gain > 1e-6 or head_q is None))
                 or (effective_status == "PARETO_PASS" and rel_s_gain > 1e-4)
             )
             if made_real_progress:
@@ -1768,7 +2200,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
 
     print(
         f"=== LEDGER v1.4 [OK] seq={entry['seq']} status={effective_status} head={dgm['head_id']} "
-        f"(gen={dgm['head_generation']}) phase={crowns['recommended_phase']} "
+        f"(gen={dgm['head_generation']}) code_sha={str(cand_code_sha)[:12]} phase={crowns['recommended_phase']} "
         f"stagnant={crowns['stagnant_rounds']} quarantined={crowns['quarantined_axes']} ==="
     )
     return 0
@@ -1836,11 +2268,23 @@ def cmd_select_parent(args: argparse.Namespace) -> int:
         "selected_parents": chosen,
         "candidates": table,
         "top_active_evoskill_lessons": [
-            {"id": x["id"], "effective_gain": x["effective_gain"], "rule": x["rule"]}
+            {
+                "id": x["id"],
+                "effective_gain": x["effective_gain"],
+                "axes": x.get("axes", []),
+                "ledger_seq": x.get("ledger_seq"),
+                "rule": x["rule"],
+            }
             for x in active_lessons[:5]
         ],
         "falsified_mechanisms_do_not_retry": [
-            {"id": f["id"], "rule": f["rule"], "holdout_delta": f["holdout_gain"]}
+            {
+                "id": f["id"],
+                "axes": f.get("axes", []),
+                "ledger_seq": f.get("ledger_seq"),
+                "rule": f["rule"],
+                "holdout_delta": f["holdout_gain"],
+            }
             for f in falsified_mechs[:8]
         ],
     }
@@ -1887,6 +2331,7 @@ def cmd_distill_lesson(args: argparse.Namespace) -> int:
     work_root = Path(args.work_root).resolve()
     lessons_path = work_root / "evoskill_lessons.json"
     dgm_path = work_root / "dgm_archive.json"
+    ledger_path = work_root / "rsi_ledger.jsonl"
 
     if args.kind == "positive" and args.holdout_gain <= 0.0:
         print(
@@ -1897,7 +2342,25 @@ def cmd_distill_lesson(args: argparse.Namespace) -> int:
         )
         return 1
 
+    axes = [a.strip() for a in (args.axes or "").split(",") if a.strip()]
+
     with workspace_lock(work_root):
+        resolved_seq: int | None = args.ledger_seq
+        if ledger_path.is_file():
+            try:
+                cnt, _, entries = _verify_and_read_ledger(ledger_path)
+            except RuntimeError as exc:
+                print(f"[ERROR] {exc}", file=sys.stderr)
+                return 2
+            if resolved_seq is not None:
+                if resolved_seq < 0 or resolved_seq >= cnt:
+                    print(f"[ERROR] --ledger-seq {resolved_seq} out of range [0, {cnt - 1}]", file=sys.stderr)
+                    return 2
+            else:
+                resolved_seq = cnt - 1
+                if not axes and entries[resolved_seq].get("axes"):
+                    axes = list(entries[resolved_seq]["axes"])
+
         cur_gen = 0
         if dgm_path.is_file():
             cur_gen = int(json.loads(dgm_path.read_text(encoding="utf-8")).get("head_generation", 0))
@@ -1923,6 +2386,8 @@ def cmd_distill_lesson(args: argparse.Namespace) -> int:
                 {
                     "id": args.id,
                     "kind": "positive",
+                    "axes": axes,
+                    "ledger_seq": resolved_seq,
                     "when": args.when,
                     "contrast": args.contrast,
                     "rule": args.rule,
@@ -1946,6 +2411,8 @@ def cmd_distill_lesson(args: argparse.Namespace) -> int:
                 {
                     "id": args.id,
                     "kind": "falsified",
+                    "axes": axes,
+                    "ledger_seq": resolved_seq,
                     "when": args.when,
                     "contrast": args.contrast,
                     "rule": args.rule,
@@ -2029,6 +2496,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--base-speed-s", type=float, default=None)
     p_init.add_argument("--baseline-per-case-json", default="")
     p_init.add_argument("--noise-leeway", type=float, default=0.005)
+    p_init.add_argument("--max-holdout-evals", type=int, default=10)
     p_init.add_argument("--include-weights", action="store_true")
     p_init.add_argument("--lane", action="append", required=True)
     p_init.add_argument("--lock", action="append", default=[])
@@ -2041,9 +2509,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--component",
         action="append",
         default=[],
-        help="'name:weight=<pts_per_unit>,headroom=<units>,role=<quality|speed|other>,observable=<local|online_only>,kind=<absolute|relative_rank>'",
+        help="'name:weight=<pts_per_unit>,headroom=<units> (or current=...,ceiling=...),role=<quality|speed|other>,observable=<local|online_only>,kind=<absolute|relative_rank>'",
     )
     p_ao.add_argument("--spec-json", default="")
+    p_ao.add_argument("--strict-tradeoff", action="store_true", help="Block candidates trading dominant lever for <5% trap")
     p_ao.set_defaults(func=cmd_align_objective)
 
     p_pt = sub.add_parser("probe-transfer", help="Record local -> external score transfer & trip mismatch alert")
@@ -2057,7 +2526,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt.add_argument("--fail-on-mismatch", action="store_true")
     p_pt.set_defaults(func=cmd_probe_transfer)
 
-    p_pe = sub.add_parser("predict-external", help="Log honest interval prediction (blocks unanchored point hype)")
+    p_pe = sub.add_parser("predict-external", help="Log honest interval prediction (append-only, scale-adaptive)")
     p_pe.add_argument("--work-root", required=True)
     p_pe.add_argument("--candidate", required=True)
     p_pe.add_argument("--low", type=float, required=True)
@@ -2065,7 +2534,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pe.add_argument("--point", type=float, default=None)
     p_pe.add_argument("--basis", required=True)
     p_pe.add_argument("--unobservable-factors", default="")
-    p_pe.add_argument("--min-unobservable-width", type=float, default=3.0)
+    p_pe.add_argument("--min-unobservable-width", type=float, default=None, help="Optional explicit absolute min width")
+    p_pe.add_argument("--min-rel-unobservable-width", type=float, default=0.05, help="Scale-relative min width (default 5%)")
     p_pe.set_defaults(func=cmd_predict_external)
 
     p_re = sub.add_parser("reconcile-external", help="Reconcile external actual score against prediction band")
@@ -2073,12 +2543,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_re.add_argument("--candidate", required=True)
     p_re.add_argument("--actual", type=float, required=True)
     p_re.add_argument("--notes", default="")
+    p_re.add_argument("--allow-reconcile-update", action="store_true")
     p_re.set_defaults(func=cmd_reconcile_external)
 
     p_wd = sub.add_parser("watchdog", help="Verify immutable locks, allowlists & secret hygiene")
     p_wd.add_argument("--manifest", required=True)
     p_wd.add_argument("--allow-promoted", action="store_true")
     p_wd.set_defaults(func=cmd_watchdog)
+
+    p_vl = sub.add_parser("verify-ledger", help="Forensically verify hash chain, archive code digests & DGM state")
+    p_vl.add_argument("--work-root", required=True)
+    p_vl.set_defaults(func=cmd_verify_ledger)
 
     p_fuse = sub.add_parser("fuse", help="Deterministically fuse disjoint lanes onto active DGM parent")
     p_fuse.add_argument("--manifest", required=True)
@@ -2092,7 +2567,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rl.add_argument("--lane", action="append", required=True)
     p_rl.set_defaults(func=cmd_reconfigure_lanes)
 
-    p_gr = sub.add_parser("gate-replay", help="Deterministic (1e-6) OR Stochastic (paired bootstrap + sign test) gate")
+    p_gr = sub.add_parser("gate-replay", help="Deterministic (1e-6) OR Stochastic (paired bootstrap + permutation) gate")
     p_gr.add_argument("--baseline-per-case-json", required=True)
     p_gr.add_argument("--per-case-json", required=True)
     p_gr.add_argument("--eval-mode", choices=("auto", "deterministic", "stochastic"), default="auto")
@@ -2104,10 +2579,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--min-detectable-effect", type=float, default=0.0)
     p_gr.add_argument("--noise-leeway", type=float, default=0.005)
     p_gr.add_argument("--strict-ci", action="store_true")
+    p_gr.add_argument("--min-effective-pairs", type=int, default=3)
+    p_gr.add_argument("--max-perm-pvalue", type=float, default=0.25)
+    p_gr.add_argument("--allow-unpaired-means", action="store_true")
     p_gr.add_argument("--out", default="")
     p_gr.set_defaults(func=cmd_gate_replay)
 
-    p_lr = sub.add_parser("ledger-record", help="Record hash-chained verdict (supports ADJUDICATED_PASS & stochastic gate)")
+    p_lr = sub.add_parser("ledger-record", help="Record hash-chained verdict with code digest & integrity checks")
     p_lr.add_argument("--work-root", required=True)
     p_lr.add_argument("--candidate", required=True)
     p_lr.add_argument("--parent-node", default="")
@@ -2117,10 +2595,23 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
     )
     p_lr.add_argument("--adjudicator", default="", help="Required for ADJUDICATED_PASS")
-    p_lr.add_argument("--adjudication-evidence", default="", help="Required multi-seed/domain proof for ADJUDICATED_PASS")
+    p_lr.add_argument("--adjudication-evidence", default="", help="Required (>=16 chars) proof for ADJUDICATED_PASS")
+    p_lr.add_argument("--override-anchors", action="store_true", help="Allow ADJUDICATED_PASS despite anchor drop")
+    p_lr.add_argument("--allow-quality-reanchor", action="store_true", help="Allow ADJUDICATED_PASS on benchmark re-anchor")
     p_lr.add_argument("--eval-mode", choices=("auto", "deterministic", "stochastic"), default="auto")
     p_lr.add_argument("--anchor-cases", default="")
+    p_lr.add_argument("--min-effective-pairs", type=int, default=3)
+    p_lr.add_argument("--max-perm-pvalue", type=float, default=0.25)
+    p_lr.add_argument("--max-holdout-evals", type=int, default=0, help="Override holdout reuse cap before fresh-seed confirm")
+    p_lr.add_argument("--fresh-seed-confirmed", action="store_true", help="Reset holdout reuse counter after fresh-seed validation")
     p_lr.add_argument("--require-alignment", action="store_true")
+    p_lr.add_argument("--enforce-alignment-tradeoff", action="store_true")
+    p_lr.add_argument("--expected-code-sha256", default="", help="Optional evaluation-time directory SHA-256 to prevent TOCTOU")
+    p_lr.add_argument("--score-consistency-tol", type=float, default=0.05)
+    p_lr.add_argument("--allow-derived-quality", action="store_true")
+    p_lr.add_argument("--override-falsified", action="store_true")
+    p_lr.add_argument("--reset-on-reject", action="store_true")
+    p_lr.add_argument("--keep-dirty-on-reject", action="store_true")
     p_lr.add_argument("--quality", type=float, required=True)
     p_lr.add_argument("--speed-s", type=float, required=True)
     p_lr.add_argument("--cost", type=float, default=None)
@@ -2150,6 +2641,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--work-root", required=True)
     p_dl.add_argument("--kind", choices=("positive", "falsified"), default="positive")
     p_dl.add_argument("--id", required=True)
+    p_dl.add_argument("--axes", default="", help="Comma-separated mechanism axis tags (enforced against retries)")
+    p_dl.add_argument("--ledger-seq", type=int, default=None, help="Optional ledger seq provenance link")
     p_dl.add_argument("--when", required=True)
     p_dl.add_argument("--contrast", required=True)
     p_dl.add_argument("--rule", required=True)

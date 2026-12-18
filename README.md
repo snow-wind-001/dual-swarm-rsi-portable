@@ -1,4 +1,4 @@
-# `dual-swarm-rsi` Portable Multi-Harness Skill Bundle (v1.4.0 · build `1.4.0+20261218.r2`)
+# `dual-swarm-rsi` Portable Multi-Harness Skill Bundle (v1.4.0 · build `1.4.0+20261218.r3`)
 
 工业级通用 **目标对齐 + 统计显著性门禁 + 防坍缩自动 RSI 寻优 + 双蜂群棘轮** 技能包（**v1.4.0 取证加固版**）。
 零第三方依赖（仅需 Python 3.10+ 标准库），原生兼容 **DeepSeek Harness (`DSH`)**、**OpenAI Codex CLI (`codex`)**、**Claude Code (`claude`)** 与 **Google Antigravity (`AGY`)**。

@@ -64,6 +64,7 @@ class DualSwarmV14TestSuite(unittest.TestCase):
         for rel_doc in (
             "dual-swarm-rsi/SKILL.md",
             "dual-swarm-rsi/references/subagent-prompts.md",
+            "claude-code-extras/agents/dual-swarm-auditor.md",
             "claude-code-extras/agents/dual-swarm-verifier.md",
             "claude-code-extras/commands/dual-swarm-rsi.md",
         ):
@@ -530,6 +531,191 @@ class DualSwarmV14TestSuite(unittest.TestCase):
         for sc in (BOOT, SWARM16, EVO):
             pv = run_py(sc, "--version", expect=0)
             self.assertIn("1.4.0+", pv.stdout)
+
+    def test_11_omitting_per_case_json_blocked_when_head_has_baseline(self) -> None:
+        """Covers P0-1 (X1): Omitting --per-case-json on PASS when HEAD has per_case_raw MUST fail (exit 2)."""
+        src = self.tmp / "src11"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        bpc = self._write_json("b11.json", {"case_a": 1.0, "case_b": 1.0})
+        w = self.tmp / "w11"
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "2.0", "--base-speed-s", "1.0",
+            "--baseline-per-case-json", bpc, "--lane", "m=a.py",
+        )
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = 'unverified'\n", encoding="utf-8")
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_omit_pc",
+            "--status", "PASS", "--quality", "3.0", "--speed-s", "0.9",
+            "--reason", "omitted per-case",
+            expect=2,
+        )
+        self.assertEqual(read_json(w / "dgm_archive.json")["head_id"], "h0")
+
+    def test_12_fake_baseline_per_case_json_cannot_override_head_baseline(self) -> None:
+        """Covers P0-2 (X2): Passing a lowered --baseline-per-case-json MUST fail (exit 2) when HEAD has a canonical baseline."""
+        src = self.tmp / "src12"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        bpc = self._write_json("b12.json", {"case_a": 1.0, "case_b": 1.0})
+        fake_b = self._write_json("fake_b12.json", {"case_a": 0.0, "case_b": 0.0})
+        reg_c = self._write_json("reg_c12.json", {"case_a": 2.0, "case_b": 0.5})
+        w = self.tmp / "w12"
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "2.0", "--base-speed-s", "1.0",
+            "--baseline-per-case-json", bpc, "--lane", "m=a.py",
+        )
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = 1\n", encoding="utf-8")
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_fake_base",
+            "--status", "PASS", "--quality", "2.5", "--speed-s", "1.0",
+            "--baseline-per-case-json", fake_b, "--per-case-json", reg_c,
+            "--reason", "fake lowered baseline",
+            expect=2,
+        )
+        self.assertEqual(read_json(w / "dgm_archive.json")["head_id"], "h0")
+
+    def test_13_fresh_per_case_json_must_pass_gate_and_reject_losing_fresh_seeds(self) -> None:
+        """Covers P0-3 (X3): Losing/disjoint-unpaired --fresh-per-case-json MUST fail (exit 2); paired winning fresh seeds PASS."""
+        src = self.tmp / "src13"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        ra_b = self._write_json("ra_b13.json", {"D1": 0.5, "D3": 0.5, "iron": [0.5, 0.0, 0.0], "them": [0.5, 0.0, 0.0]})
+        ra_c = self._write_json("ra_c13.json", {"D1": 0.5, "D3": 0.5, "iron": [1.0, 1.0, 0.5], "them": [0.0, 0.0, 0.0]})
+        bad_fresh = self._write_json("bad_f13.json", {"D1": 0.0, "D3": 0.0, "iron": [0.0, 0.0, 0.0], "them": [0.0, 0.0, 0.0]})
+        disjoint_bad = self._write_json("disj_f13.json", {"Z1": [0.0, 0.0, 0.0]})
+        fresh_base = self._write_json("fresh_b13.json", {"Z1": [0.0, 0.0, 0.0], "Z2": [0.5, 0.0, 0.0]})
+        fresh_win = self._write_json("fresh_w13.json", {"Z1": [1.0, 1.0, 0.5], "Z2": [0.5, 0.5, 0.0]})
+
+        w = self.tmp / "w13"
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--eval-mode", "stochastic", "--anchor-cases", "D1,D3",
+            "--base-quality", "2.0", "--base-speed-s", "10.0", "--max-holdout-evals", "1",
+            "--baseline-per-case-json", ra_b, "--lane", "m=a.py",
+        )
+        # Burn budget of 1
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = 'burn'\n", encoding="utf-8")
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_burn",
+            "--status", "REJECT", "--quality", "0.0", "--speed-s", "10.0",
+            "--per-case-json", bad_fresh, "--reason", "burn eval",
+            expect=0,
+        )
+        # All-zero fresh_per_case_json MUST fail (exit 2)
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = 'cand'\n", encoding="utf-8")
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_bad_fresh",
+            "--status", "PASS", "--quality", "3.5", "--speed-s", "9.0",
+            "--per-case-json", ra_c, "--fresh-seed-confirmed", "--fresh-per-case-json", bad_fresh,
+            "--reason", "all-zero fresh",
+            expect=2,
+        )
+        # Disjoint fresh_per_case_json without paired --fresh-baseline-per-case-json MUST fail (exit 2)
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_disj_fresh",
+            "--status", "PASS", "--quality", "3.5", "--speed-s", "9.0",
+            "--per-case-json", ra_c, "--fresh-seed-confirmed", "--fresh-per-case-json", disjoint_bad,
+            "--reason", "unpaired disjoint fresh",
+            expect=2,
+        )
+        # Paired winning fresh seeds MUST succeed, reset holdout budget to 0, and promote HEAD!
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "c_good_fresh",
+            "--status", "PASS", "--quality", "3.5", "--speed-s", "9.0",
+            "--per-case-json", ra_c, "--fresh-seed-confirmed",
+            "--fresh-baseline-per-case-json", fresh_base, "--fresh-per-case-json", fresh_win,
+            "--reason", "paired fresh-seed confirmation passed",
+            expect=0,
+        )
+        self.assertEqual(read_json(w / "dgm_archive.json")["head_id"], "c_good_fresh")
+        self.assertEqual(read_json(w / "pareto_crowns.json")["holdout_evals_since_reanchor"], 0)
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=0)
+
+    def test_14_candidate_path_traversal_blocked_without_touching_external_files(self) -> None:
+        """Covers P1-4 (X5): Path traversal in --candidate / --base-tag MUST fail (exit 2) and never mutate outside work_root."""
+        outside_victim = self.tmp / "escaped_cand"
+        (outside_victim / "code").mkdir(parents=True)
+        sentinel = outside_victim / "code" / "precious.txt"
+        sentinel.write_text("DO_NOT_DELETE\n", encoding="utf-8")
+
+        src = self.tmp / "src14"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        w = self.tmp / "nested" / "w14"
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "1.0", "--base-speed-s", "1.0", "--lane", "m=a.py",
+        )
+        (w / "lanes" / "m" / "code" / "a.py").write_text("v = 2\n", encoding="utf-8")
+        run_py(
+            BOOT, "ledger-record", "--work-root", w, "--candidate", "../../../escaped_cand",
+            "--status", "PASS", "--quality", "2.0", "--speed-s", "0.9", "--reason", "traversal",
+            expect=2,
+        )
+        self.assertTrue(sentinel.is_file())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_DELETE\n")
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=0)
+
+    def test_15_verify_ledger_detects_pareto_crowns_quarantine_and_holdout_tamper(self) -> None:
+        """Covers P1-5 (X4): Out-of-band tampering of quarantined_axes / holdout_evals_since_reanchor MUST fail verify-ledger."""
+        src = self.tmp / "src15"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        bpc = self._write_json("b15.json", {"a": 1.0, "b": 1.0})
+        reg = self._write_json("r15.json", {"a": 0.5, "b": 0.5})
+        w = self.tmp / "w15"
+        run_py(
+            BOOT, "init", "--work-root", w, "--base-dir", src, "--base-tag", "h0",
+            "--base-quality", "2.0", "--base-speed-s", "1.0",
+            "--baseline-per-case-json", bpc, "--lane", "m=a.py",
+        )
+        for i in range(3):
+            (w / "lanes" / "m" / "code" / "a.py").write_text(f"v = -{i}\n", encoding="utf-8")
+            run_py(
+                BOOT, "ledger-record", "--work-root", w, "--candidate", f"bad_{i}",
+                "--status", "PASS", "--quality", "1.0", "--speed-s", "1.0",
+                "--per-case-json", reg, "--axes", "toxic_axis", "--reason", "fail",
+            )
+        crowns_p = w / "pareto_crowns.json"
+        orig_crowns = crowns_p.read_text(encoding="utf-8")
+        crowns = json.loads(orig_crowns)
+        self.assertIn("toxic_axis", crowns["quarantined_axes"])
+        self.assertEqual(crowns["holdout_evals_since_reanchor"], 3)
+
+        # Tamper holdout counter only -> verify-ledger MUST exit 2
+        c1 = json.loads(orig_crowns)
+        c1["holdout_evals_since_reanchor"] = 0
+        crowns_p.write_text(json.dumps(c1), encoding="utf-8")
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=2)
+
+        # Tamper quarantined_axes only -> verify-ledger MUST exit 2
+        c2 = json.loads(orig_crowns)
+        c2["quarantined_axes"] = []
+        c2["axis_failure_streaks"] = {}
+        crowns_p.write_text(json.dumps(c2), encoding="utf-8")
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=2)
+
+        # Restore -> verify-ledger PASS
+        crowns_p.write_text(orig_crowns, encoding="utf-8")
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=0)
+
+    def test_16_reconcile_update_preserves_prior_actual_in_revision_history(self) -> None:
+        """Covers P2-6 (X8): --allow-reconcile-update MUST preserve prior actual score in revision_history."""
+        src = self.tmp / "src16"
+        src.mkdir()
+        (src / "a.py").write_text("v = 0\n", encoding="utf-8")
+        w = self.tmp / "w16"
+        run_py(BOOT, "init", "--work-root", w, "--base-dir", src, "--lane", "m=a.py")
+        run_py(BOOT, "predict-external", "--work-root", w, "--candidate", "c1", "--low", "80", "--high", "90", "--basis", "b")
+        run_py(BOOT, "reconcile-external", "--work-root", w, "--candidate", "c1", "--actual", "70")
+        run_py(BOOT, "reconcile-external", "--work-root", w, "--candidate", "c1", "--actual", "85", "--allow-reconcile-update")
+        pl = read_json(w / "prediction_ledger.json")
+        self.assertEqual(pl["predictions"][0]["actual"], 85.0)
+        self.assertTrue(any(h.get("actual") == 70.0 for h in pl.get("revision_history", [])))
+        run_py(BOOT, "verify-ledger", "--work-root", w, expect=0)
 
 
 if __name__ == "__main__":

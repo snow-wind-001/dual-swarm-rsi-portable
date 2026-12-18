@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-SKILL_BUILD_VERSION = "1.4.0+20261218.r2"
+SKILL_BUILD_VERSION = "1.4.0+20261218.r3"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bootstrap_dual_swarm import compute_path_sha256  # noqa: E402

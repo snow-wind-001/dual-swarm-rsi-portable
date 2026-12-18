@@ -13,7 +13,7 @@ disable-model-invocation: false
 metadata:
   short-description: Objective-Aligned & Statistical Dual-Swarm RSI Ratchet (v1.4)
   version: "1.4.0"
-  build: "1.4.0+20261218.r2"
+  build: "1.4.0+20261218.r3"
 ---
 
 # Dual-Swarm & Automated RSI Optimization Skill (v1.4)

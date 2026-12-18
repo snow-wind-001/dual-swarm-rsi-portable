@@ -272,7 +272,7 @@ def compute_grid_cell(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Universal Multi-Core 2D MAP-Elites & Pareto RSI Optimizer v1.4")
-    ap.add_argument("--version", action="version", version="%(prog)s 1.4.0+20261218.r2")
+    ap.add_argument("--version", action="version", version="%(prog)s 1.4.0+20261218.r3")
     ap.add_argument("--space-json", required=True, help="JSON parameter space definition")
     ap.add_argument("--eval-cmd", required=True, help="Command template containing {config_json}")
     ap.add_argument("--cwd", default=".", help="Working directory for --eval-cmd")

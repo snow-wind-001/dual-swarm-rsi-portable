@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-SKILL_BUILD_VERSION = "1.4.0+20261218.r2"
+SKILL_BUILD_VERSION = "1.4.0+20261218.r3"
 
 SKIP_DIR_NAMES = frozenset({
     ".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
@@ -349,6 +349,38 @@ def parse_lane_spec(spec: str) -> tuple[str, list[str]]:
     if not patterns:
         raise ValueError(f"Lane '{name}' must declare at least one allowlisted file or glob")
     return name, sorted(set(patterns))
+
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,127}$")
+RESERVED_IDS = frozenset({".", "..", "_rejected"})
+
+
+def validate_safe_identifier(value: str, field_name: str) -> str:
+    """Reject path separators, traversal ('..'), or empty/reserved identifiers."""
+    s = (value or "").strip()
+    if (
+        not s
+        or s in RESERVED_IDS
+        or ".." in s
+        or "/" in s
+        or "\\" in s
+        or not SAFE_ID_RE.fullmatch(s)
+    ):
+        raise ValueError(
+            f"Invalid {field_name} '{value}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ "
+            f"with no path separators, '..' traversal, or reserved names."
+        )
+    return s
+
+
+def _assert_within_dir(child: Path, parent: Path) -> Path:
+    parent_res = parent.resolve()
+    child_res = child.resolve()
+    try:
+        child_res.relative_to(parent_res)
+    except ValueError as exc:
+        raise ValueError(f"Path escape blocked: '{child_res}' escapes '{parent_res}'") from exc
+    return child_res
 
 
 def sha256_json_line(payload: dict[str, Any]) -> str:
@@ -769,6 +801,11 @@ def compute_active_lessons(
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    try:
+        validate_safe_identifier(args.base_tag, "--base-tag")
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
     work_root = Path(args.work_root).resolve()
     base_dir = Path(args.base_dir).resolve()
     if not base_dir.is_dir():
@@ -874,6 +911,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "code_file_count": base_cnt,
                 "code_sha256": base_sha,
                 "per_case_sha256": base_pc_sha,
+                "holdout_evals_after": 0,
                 "overrides_used": [],
                 "axes": [],
                 "reason": f"Initialized Dual-Swarm Ratchet v1.4 workspace (profile={profile}, eval_mode={args.eval_mode})",
@@ -1130,6 +1168,11 @@ def cmd_align_objective(args: argparse.Namespace) -> int:
 
 def cmd_probe_transfer(args: argparse.Namespace) -> int:
     """Record local-delta -> external-delta conversion and halt on objective mismatch."""
+    try:
+        validate_safe_identifier(args.candidate, "--candidate")
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
     work_root = Path(args.work_root).resolve()
     align_path = work_root / "objective_alignment.json"
     crowns_path = work_root / "pareto_crowns.json"
@@ -1207,6 +1250,11 @@ def _recompute_prediction_stats(pdata: dict[str, Any], direction: str = "maximiz
 
 
 def cmd_predict_external(args: argparse.Namespace) -> int:
+    try:
+        validate_safe_identifier(args.candidate, "--candidate")
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
     work_root = Path(args.work_root).resolve()
     pred_path = work_root / "prediction_ledger.json"
     align_path = work_root / "objective_alignment.json"
@@ -1338,6 +1386,11 @@ def cmd_reconcile_external(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        if matched.get("actual") is not None and args.allow_reconcile_update:
+            superseded = dict(matched)
+            superseded["superseded_utc"] = utc_now()
+            superseded["superseded_reason"] = "allow_reconcile_update"
+            pdata.setdefault("revision_history", []).append(superseded)
 
         mid = matched["point"] if matched.get("point") is not None else 0.5 * (matched["low"] + matched["high"])
         matched["actual"] = args.actual
@@ -1470,6 +1523,11 @@ def cmd_watchdog(args: argparse.Namespace) -> int:
 
 
 def cmd_fuse(args: argparse.Namespace) -> int:
+    try:
+        validate_safe_identifier(args.out_lane, "--out-lane")
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
     manifest_path = Path(args.manifest).resolve()
     work_root = manifest_path.parent
     with workspace_lock(work_root):
@@ -1655,13 +1713,22 @@ def _audit_state_against_ledger(
     expected_head = entries[0]["candidate"]
     latest_node_ledger: dict[str, dict[str, Any]] = {}
     valid_promoted_candidates: set[str] = set()
+    replayed_streaks: dict[str, int] = {}
 
     for e in entries:
         st = e.get("status")
         cand = e.get("candidate")
+        e_axes = e.get("axes") or []
         if st in ("GENESIS", "PASS", "ADJUDICATED_PASS", "PARETO_PASS", "STEPPING_STONE"):
             valid_promoted_candidates.add(cand)
             latest_node_ledger[cand] = e
+        if st in ("PASS", "ADJUDICATED_PASS", "PARETO_PASS"):
+            for ax in e_axes:
+                replayed_streaks[str(ax)] = 0
+        elif st == "REJECT":
+            for ax in e_axes:
+                replayed_streaks[str(ax)] = replayed_streaks.get(str(ax), 0) + 1
+
         if st == "GENESIS":
             expected_head = cand
         elif st in ("PASS", "ADJUDICATED_PASS") and e.get("advanced_head", True):
@@ -1724,6 +1791,28 @@ def _audit_state_against_ledger(
         if ck and ck.get("candidate") not in valid_promoted_candidates:
             violations.append(f"pareto_crowns.json {crown_key} references unverified candidate '{ck.get('candidate')}'")
 
+    # Verify pareto_crowns.json quarantine streaks & holdout reuse counter against ledger replay (P1-5)
+    thresh = int(crowns.get("quarantine_streak_threshold", 3))
+    exp_quarantined = sorted(ax for ax, cnt in replayed_streaks.items() if cnt >= thresh)
+    actual_quarantined = sorted(str(ax) for ax in (crowns.get("quarantined_axes") or []))
+    if actual_quarantined != exp_quarantined:
+        violations.append(
+            f"pareto_crowns.json quarantined_axes={actual_quarantined} != ledger-derived {exp_quarantined} (out-of-band tamper!)"
+        )
+    actual_streaks = crowns.get("axis_failure_streaks") or {}
+    for ax, exp_cnt in replayed_streaks.items():
+        if int(actual_streaks.get(ax, -1)) != exp_cnt:
+            violations.append(
+                f"pareto_crowns.json axis_failure_streaks['{ax}']={actual_streaks.get(ax)} != ledger-derived {exp_cnt}"
+            )
+    if entries and "holdout_evals_after" in entries[-1]:
+        exp_holdout = int(entries[-1]["holdout_evals_after"])
+        act_holdout = crowns.get("holdout_evals_since_reanchor")
+        if act_holdout is None or int(act_holdout) != exp_holdout:
+            violations.append(
+                f"pareto_crowns.json holdout_evals_since_reanchor={act_holdout} != ledger-derived {exp_holdout} (out-of-band tamper!)"
+            )
+
     pred_path = work_root / "prediction_ledger.json"
     if pred_path.is_file():
         pdata = json.loads(pred_path.read_text(encoding="utf-8"))
@@ -1772,6 +1861,13 @@ def cmd_verify_ledger(args: argparse.Namespace) -> int:
 
 
 def cmd_ledger_record(args: argparse.Namespace) -> int:
+    try:
+        validate_safe_identifier(args.candidate, "--candidate")
+        if args.parent_node:
+            validate_safe_identifier(args.parent_node, "--parent-node")
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
     work_root = Path(args.work_root).resolve()
     ledger_path = work_root / "rsi_ledger.jsonl"
     crowns_path = work_root / "pareto_crowns.json"
@@ -1939,14 +2035,82 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         effective_status = requested_status
         reason_notes = [args.reason] + alignment_warnings
         per_case_verdict: dict[str, Any] | None = None
-        ref_pc_raw = (
-            load_per_case_raw(args.baseline_per_case_json)
-            or head_node.get("per_case_raw")
+
+        head_pc_raw = (
+            head_node.get("per_case_raw")
             or ({k: [float(v)] for k, v in head_node["per_case"].items()} if head_node.get("per_case") else None)
         )
+        # P0-1: When HEAD carries a canonical per-case baseline, omitting --per-case-json on promotion is FORBIDDEN!
+        if head_pc_raw is not None and cand_pc_raw is None and requested_status in ("PASS", "ADJUDICATED_PASS", "STEPPING_STONE"):
+            print(
+                f"[REJECT] MISSING_PER_CASE_JSON: HEAD node '{old_head_id}' carries a canonical per-case baseline, "
+                f"so --per-case-json is mandatory for status={requested_status}!",
+                file=sys.stderr,
+            )
+            return 2
 
+        # P0-2: Disallow silently overriding HEAD's canonical baseline via --baseline-per-case-json!
+        supplied_base_pc = load_per_case_raw(args.baseline_per_case_json) if args.baseline_per_case_json.strip() else None
+        overrode_baseline_pc = False
+        if supplied_base_pc is not None and head_pc_raw is not None:
+            if compute_per_case_sha256(supplied_base_pc) != compute_per_case_sha256(head_pc_raw):
+                if not (requested_status == "ADJUDICATED_PASS" and args.allow_quality_reanchor):
+                    print(
+                        f"[REJECT] BASELINE_PER_CASE_OVERRIDE_FORBIDDEN: supplied --baseline-per-case-json differs "
+                        f"from HEAD '{old_head_id}' canonical baseline! Omit --baseline-per-case-json to use HEAD's "
+                        f"bound baseline, or use ADJUDICATED_PASS --allow-quality-reanchor when changing benchmark suite.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                overrode_baseline_pc = True
+        ref_pc_raw = supplied_base_pc if (overrode_baseline_pc or head_pc_raw is None) else head_pc_raw
+
+        # P0-3: When --fresh-per-case-json is provided, ACTUALLY evaluate fresh-seed gate (never accept losing/unpaired files!)
         fresh_pc_raw = load_per_case_raw(args.fresh_per_case_json) if args.fresh_per_case_json.strip() else None
+        fresh_base_raw = (
+            load_per_case_raw(args.fresh_baseline_per_case_json)
+            if args.fresh_baseline_per_case_json.strip()
+            else None
+        )
         fresh_pc_sha = compute_per_case_sha256(fresh_pc_raw)
+        fresh_base_sha = compute_per_case_sha256(fresh_base_raw)
+        if fresh_pc_raw is not None:
+            if not fresh_pc_raw:
+                print("[REJECT] FRESH_SEED_GATE_FAILED: --fresh-per-case-json is empty!", file=sys.stderr)
+                return 2
+            if fresh_base_raw is None:
+                shared_with_head = bool(head_pc_raw) and bool(set(fresh_pc_raw.keys()) & set((head_pc_raw or {}).keys()))
+                if not shared_with_head:
+                    print(
+                        "[REJECT] FRESH_SEED_GATE_FAILED: disjoint --fresh-per-case-json requires paired "
+                        "--fresh-baseline-per-case-json so fresh-seed improvement can be verified!",
+                        file=sys.stderr,
+                    )
+                    return 2
+                fresh_cmp_base = head_pc_raw
+            else:
+                fresh_cmp_base = fresh_base_raw
+            assert fresh_cmp_base is not None
+            fresh_anchors = [a for a in anchors if any(k == a or k.split("@", 1)[0] == a for k in fresh_cmp_base)]
+            fresh_verdict = evaluate_per_case_gate(
+                fresh_cmp_base,
+                fresh_pc_raw,
+                direction=direction,
+                eval_mode=eval_mode,
+                tol=args.case_tol,
+                anchor_cases=fresh_anchors,
+                noise_leeway=leeway,
+                min_effective_pairs=min(args.min_effective_pairs, max(1, len(fresh_pc_raw))),
+                max_perm_pvalue=min(0.99, max(1e-4, float(args.max_perm_pvalue))),
+            )
+            if not fresh_verdict["passed"]:
+                print(
+                    f"[REJECT] FRESH_SEED_GATE_FAILED: candidate failed fresh-seed confirmation gate "
+                    f"(mode={fresh_verdict['eval_mode']}, anchors_failed={fresh_verdict.get('anchor_failures')}, "
+                    f"collapsed={fresh_verdict.get('collapsed_families')}, mean_gain={fresh_verdict.get('mean_paired_gain')})!",
+                    file=sys.stderr,
+                )
+                return 2
 
         # Collect every active override flag so all governance overrides are cryptographically audited in rsi_ledger.jsonl
         overrides_used: list[str] = []
@@ -1958,6 +2122,7 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             ("fresh_seed_confirmed", args.fresh_seed_confirmed),
             ("keep_dirty_on_reject", args.keep_dirty_on_reject),
             ("override_anchors", args.override_anchors),
+            ("override_baseline_per_case", overrode_baseline_pc),
             ("override_falsified", args.override_falsified),
         ):
             if flag_val:
@@ -2117,7 +2282,10 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         # Preserve rejected candidate snapshot BEFORE lite rollback so falsified experiments remain reproducible!
         rejected_snap_str: str | None = None
         if effective_status == "REJECT" and snap_src.is_dir():
-            rej_dst = work_root / "archive" / "_rejected" / f"seq{seq:04d}_{args.candidate}" / "code"
+            rej_dst = _assert_within_dir(
+                work_root / "archive" / "_rejected" / f"seq{seq:04d}_{args.candidate}" / "code",
+                work_root / "archive",
+            )
             parent_snap = Path(manifest.get("active_parent_dir", manifest["base_source"]))
             copy_clean_tree(snap_src, rej_dst, include_weights=inc_w, hardlink_immutable=False, make_writable=True)
             if parent_snap.is_dir():
@@ -2149,6 +2317,8 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
             "derived_quality_formula": args.derived_quality_formula.strip() or None,
             "fresh_seed_evidence": args.fresh_seed_evidence.strip() or None,
             "fresh_per_case_sha256": fresh_pc_sha,
+            "fresh_baseline_per_case_sha256": fresh_base_sha,
+            "holdout_evals_after": holdout_evals,
             "adjudicator": args.adjudicator if effective_status == "ADJUDICATED_PASS" else None,
             "adjudication_evidence": args.adjudication_evidence if effective_status == "ADJUDICATED_PASS" else None,
             "quality": args.quality,
@@ -2174,7 +2344,10 @@ def cmd_ledger_record(args: argparse.Namespace) -> int:
         advanced_head = False
 
         if effective_status in ("PASS", "ADJUDICATED_PASS", "PARETO_PASS", "STEPPING_STONE"):
-            snap_dst = work_root / "archive" / args.candidate / "code"
+            snap_dst = _assert_within_dir(
+                work_root / "archive" / args.candidate / "code",
+                work_root / "archive",
+            )
             if snap_src.is_dir():
                 parent_snap = Path(dgm["nodes"].get(parent_id, {}).get("snapshot_dir", ""))
                 copy_clean_tree(snap_src, snap_dst, include_weights=inc_w, hardlink_immutable=False, make_writable=True)
@@ -2461,6 +2634,11 @@ def cmd_select_parent(args: argparse.Namespace) -> int:
 
 
 def cmd_checkout_parent(args: argparse.Namespace) -> int:
+    try:
+        validate_safe_identifier(args.node, "--node")
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
     manifest_path = Path(args.manifest).resolve()
     work_root = manifest_path.parent
     with workspace_lock(work_root):
@@ -2789,7 +2967,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_lr.add_argument("--max-holdout-evals", type=int, default=0, help="Override holdout reuse cap before fresh-seed confirm")
     p_lr.add_argument("--fresh-seed-confirmed", action="store_true", help="Reset holdout reuse counter (requires --fresh-seed-evidence or --fresh-per-case-json)")
     p_lr.add_argument("--fresh-seed-evidence", default="", help="Required (>=12 chars) fresh-seed validation evidence")
-    p_lr.add_argument("--fresh-per-case-json", default="", help="Optional fresh-seed per-case JSON artifact")
+    p_lr.add_argument("--fresh-per-case-json", default="", help="Optional fresh-seed candidate per-case JSON artifact")
+    p_lr.add_argument("--fresh-baseline-per-case-json", default="", help="Paired HEAD per-case JSON on the same fresh seeds")
     p_lr.add_argument("--require-alignment", action="store_true")
     p_lr.add_argument("--enforce-alignment-tradeoff", action="store_true")
     p_lr.add_argument("--expected-code-sha256", default="", help="Optional evaluation-time directory SHA-256 to prevent TOCTOU")
